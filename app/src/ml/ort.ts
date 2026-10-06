@@ -26,26 +26,38 @@ const DET_OUTPUT_COUNT = 9;
 
 let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
+let sessionsPromise: Promise<{ det: ort.InferenceSession; rec: ort.InferenceSession }> | null = null;
 
 async function sessions() {
-  if (!detSession) {
-    const detPath = Platform.OS === 'android' ? await GalleryNative.getModelPath(DET_MODEL) : assetUri(DET_MODEL);
-    const recPath = Platform.OS === 'android' ? await GalleryNative.getModelPath(REC_MODEL) : assetUri(REC_MODEL);
-    // Strict gentle CPU limits: 1 thread per session prevents ONNX from monopolizing CPU cores or causing thermal throttling
-    const sessionOpts: ort.InferenceSession.SessionOptions = {
-      intraOpNumThreads: 1,
-      interOpNumThreads: 1,
-      executionMode: 'sequential',
-      graphOptimizationLevel: 'all',
-      enableCpuMemArena: true,
-      enableMemPattern: true,
-    };
-    [detSession, recSession] = await Promise.all([
-      ort.InferenceSession.create(detPath, sessionOpts),
-      ort.InferenceSession.create(recPath, sessionOpts),
-    ]);
+  if (detSession && recSession) {
+    return { det: detSession, rec: recSession };
   }
-  return { det: detSession!, rec: recSession! };
+  if (!sessionsPromise) {
+    sessionsPromise = (async () => {
+      const detPath = Platform.OS === 'android' ? await GalleryNative.getModelPath(DET_MODEL) : assetUri(DET_MODEL);
+      const recPath = Platform.OS === 'android' ? await GalleryNative.getModelPath(REC_MODEL) : assetUri(REC_MODEL);
+      // Strict gentle CPU limits: 1 thread per session prevents ONNX from monopolizing CPU cores or causing thermal throttling
+      const sessionOpts: ort.InferenceSession.SessionOptions = {
+        intraOpNumThreads: 1,
+        interOpNumThreads: 1,
+        executionMode: 'sequential',
+        graphOptimizationLevel: 'all',
+        enableCpuMemArena: true,
+        enableMemPattern: true,
+      };
+      const [det, rec] = await Promise.all([
+        ort.InferenceSession.create(detPath, sessionOpts),
+        ort.InferenceSession.create(recPath, sessionOpts),
+      ]);
+      detSession = det;
+      recSession = rec;
+      return { det, rec };
+    })().catch(err => {
+      sessionsPromise = null;
+      throw err;
+    });
+  }
+  return sessionsPromise;
 }
 
 export type Face = {

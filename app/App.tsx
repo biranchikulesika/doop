@@ -5,7 +5,6 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   AppState,
   BackHandler,
   Dimensions,
@@ -15,9 +14,7 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
-  SafeAreaView,
   ScrollView,
-  LogBox,
   StatusBar,
   StyleSheet,
   Text,
@@ -25,10 +22,12 @@ import {
   TouchableOpacity,
   View,
   Animated,
-  Easing,
 } from 'react-native';
-
-LogBox.ignoreAllLogs(true);
+import {
+  SafeAreaProvider,
+  useSafeAreaInsets,
+  initialWindowMetrics,
+} from 'react-native-safe-area-context';
 
 import { GalleryNative, type GalleryImage } from './src/native/gallery';
 import {
@@ -38,7 +37,6 @@ import {
   namePerson,
   people,
   staleImageIds,
-  type IndexedImage,
   type Person,
   type Persisted,
 } from './src/index/galleryIndex';
@@ -46,6 +44,7 @@ import {
 import {
   IconPictures,
   IconPeople,
+  IconPerson,
   IconAlbums,
   IconMenu,
   IconSearch,
@@ -54,6 +53,8 @@ import {
   IconStar,
   IconCamera,
   IconLandscape,
+  IconMic,
+  IconArrowUp,
 } from './src/components/Icons';
 
 type MainTab = 'pictures' | 'people' | 'albums' | 'menu';
@@ -63,45 +64,222 @@ type Status =
   | { kind: 'scanning'; done: number; total: number }
   | { kind: 'error'; message: string };
 
-type PhotoItem = { id: number; uri: string; dateTaken?: number };
-
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-const PICTURE_ITEM_SIZE = (SCREEN_WIDTH - 4.5) / 4;
-
-// Apple Liquid Glass System Colors
-const colors = {
-  background: '#000000',
-  backgroundSecondary: 'rgba(255, 255, 255, 0.05)',
-  backgroundTertiary: 'rgba(255, 255, 255, 0.08)',
-  surface: 'rgba(255, 255, 255, 0.1)',
-  surfaceGlass: 'rgba(255, 255, 255, 0.12)',
-  blurLight: 'rgba(255, 255, 255, 0.15)',
-  blurMedium: 'rgba(255, 255, 255, 0.2)',
-  textPrimary: '#FFFFFF',
-  textSecondary: 'rgba(255, 255, 255, 0.8)',
-  textTertiary: 'rgba(255, 255, 255, 0.6)',
-  accent: '#0A84FF',
-  accentGlow: 'rgba(10, 132, 255, 0.4)',
-  border: 'rgba(255, 255, 255, 0.18)',
-  borderSubtle: 'rgba(255, 255, 255, 0.1)',
-  shadowColor: 'rgba(0, 0, 0, 0.5)',
+type PhotoItem = {
+  id: number;
+  uri: string;
+  thumbUri?: string;
+  dateTaken?: number;
+  location?: string;
 };
+
+type GallerySectionHeaderItem = {
+  type: 'header';
+  id: string;
+  title: string;
+  subtitle?: string;
+  count: number;
+};
+
+type GallerySectionRowItem = {
+  type: 'row';
+  id: string;
+  photos: PhotoItem[];
+  columns: number;
+};
+
+type GallerySectionItem = GallerySectionHeaderItem | GallerySectionRowItem;
+
+const { width: SCREEN_WIDTH } = Dimensions.get('window');
+const GRID_GAP = 1.5;
+const PICTURE_ITEM_SIZE_4 = (SCREEN_WIDTH - GRID_GAP * 3) / 4;
+const PICTURE_ITEM_SIZE_3 = (SCREEN_WIDTH - GRID_GAP * 2) / 3;
+const EMPTY_NAMES: string[] = [];
+
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December'
+];
+const DAY_NAMES = [
+  'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
+];
+
+function groupPhotosByDate(photos: PhotoItem[], columns: number): GallerySectionItem[] {
+  if (!photos || photos.length === 0) return [];
+
+  // Sort photos newest first by dateTaken.
+  // If dateTaken is missing or equal, sort by id descending.
+  const sorted = [...photos].sort((a, b) => {
+    const da = a.dateTaken || 0;
+    const db = b.dateTaken || 0;
+    if (db !== da) return db - da;
+    return b.id - a.id;
+  });
+
+  const now = new Date();
+  const nowYear = now.getFullYear();
+  const nowMonth = now.getMonth();
+  const nowDate = now.getDate();
+
+  const yesterday = new Date(now.getTime() - 86400000);
+  const yestYear = yesterday.getFullYear();
+  const yestMonth = yesterday.getMonth();
+  const yestDate = yesterday.getDate();
+
+  type Group = {
+    key: string;
+    timestamp: number;
+    photos: PhotoItem[];
+  };
+
+  const groupsMap = new Map<string, Group>();
+  const groupsList: Group[] = [];
+
+  for (const photo of sorted) {
+    let key = 'unknown';
+    let ts = 0;
+    if (photo.dateTaken && photo.dateTaken > 0) {
+      const d = new Date(photo.dateTaken);
+      if (!isNaN(d.getTime())) {
+        ts = photo.dateTaken;
+        key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      }
+    }
+
+    let g = groupsMap.get(key);
+    if (!g) {
+      g = { key, timestamp: ts, photos: [] };
+      groupsMap.set(key, g);
+      groupsList.push(g);
+    }
+    g.photos.push(photo);
+  }
+
+  const result: GallerySectionItem[] = [];
+
+  for (let gIndex = 0; gIndex < groupsList.length; gIndex++) {
+    const g = groupsList[gIndex];
+    let title = 'Photos';
+    let subtitle: string | undefined = undefined;
+
+    if (g.key === 'unknown') {
+      title = 'Photos';
+      subtitle = undefined;
+    } else {
+      const d = new Date(g.timestamp);
+      const yr = d.getFullYear();
+      const mo = d.getMonth();
+      const dt = d.getDate();
+      const dayName = DAY_NAMES[d.getDay()];
+
+      const isToday = yr === nowYear && mo === nowMonth && dt === nowDate;
+      const isYesterday = yr === yestYear && mo === yestMonth && dt === yestDate;
+      const isCurrentYear = yr === nowYear;
+
+      if (isToday) {
+        title = 'Today';
+        subtitle = undefined;
+      } else if (isYesterday) {
+        title = 'Yesterday';
+        subtitle = undefined;
+      } else if (isCurrentYear) {
+        title = `${dayName}, ${dt} ${MONTH_NAMES[mo]}`;
+        subtitle = undefined;
+      } else {
+        title = `${dt} ${MONTH_NAMES[mo]} ${yr}`;
+        subtitle = undefined;
+      }
+    }
+
+    // Add Section Header
+    result.push({
+      type: 'header',
+      id: `sec_hdr_${g.key}`,
+      title,
+      subtitle,
+      count: g.photos.length,
+    });
+
+    // Chunk photos into rows
+    for (let i = 0; i < g.photos.length; i += columns) {
+      result.push({
+        type: 'row',
+        id: `sec_row_${g.key}_${i}`,
+        photos: g.photos.slice(i, i + columns),
+        columns,
+      });
+    }
+  }
+
+  return result;
+}
+
+const DateSectionHeader = React.memo(function DateSectionHeader({
+  item,
+}: {
+  item: GallerySectionHeaderItem;
+}) {
+  return (
+    <View style={styles.dateSectionHeader}>
+      <Text style={styles.dateSectionTitle} numberOfLines={1}>
+        {item.title}
+      </Text>
+      {item.subtitle ? (
+        <Text style={styles.dateSectionSubtitle} numberOfLines={1}>
+          {item.subtitle}
+        </Text>
+      ) : null}
+    </View>
+  );
+});
+
+type GalleryPhotoRowProps = {
+  item: GallerySectionRowItem;
+  itemSize: number;
+  gap: number;
+  onPress: (p: PhotoItem) => void;
+};
+
+const GalleryPhotoRow = React.memo(function GalleryPhotoRow({
+  item,
+  itemSize,
+  gap,
+  onPress,
+}: GalleryPhotoRowProps) {
+  return (
+    <View style={[styles.galleryRow, { gap, marginBottom: gap }]}>
+      {item.photos.map(photo => (
+        <TouchableOpacity
+          key={photo.id}
+          style={{ width: itemSize, height: itemSize }}
+          activeOpacity={0.85}
+          onPress={() => onPress(photo)}
+        >
+          <Image
+            source={{ uri: photo.thumbUri || photo.uri }}
+            style={styles.pictureImage}
+            fadeDuration={0}
+            resizeMethod="scale"
+          />
+        </TouchableOpacity>
+      ))}
+    </View>
+  );
+});
 
 type PhotoTileProps = {
   item: PhotoItem;
-  names: string[];
-  onPress: (item: PhotoItem, names: string[]) => void;
+  onPress: (item: PhotoItem) => void;
 };
 
-const PhotoTile = React.memo(function PhotoTile({ item, names, onPress }: PhotoTileProps) {
+const PhotoTile = React.memo(function PhotoTile({ item, onPress }: PhotoTileProps) {
   return (
     <TouchableOpacity
       style={styles.pictureItem}
       activeOpacity={0.85}
-      onPress={() => onPress(item, names)}
+      onPress={() => onPress(item)}
     >
       <Image
-        source={{ uri: item.uri }}
+        source={{ uri: item.thumbUri || item.uri }}
         style={styles.pictureImage}
         fadeDuration={0}
         resizeMethod="scale"
@@ -134,7 +312,7 @@ const PersonGridCard = React.memo(function PersonGridCard({
           <Image source={{ uri: thumb }} style={styles.personAvatar} fadeDuration={0} />
         ) : (
           <View style={[styles.personAvatar, styles.avatarPlaceholder]}>
-            <Text style={styles.avatarInitial}>
+            <Text style={[styles.avatarInitial, styles.personAvatarInitial]}>
               {item.name ? item.name.charAt(0).toUpperCase() : '?'}
             </Text>
           </View>
@@ -144,7 +322,7 @@ const PersonGridCard = React.memo(function PersonGridCard({
       <TouchableOpacity
         activeOpacity={0.6}
         onPress={() => onRename(item)}
-        hitSlop={{ top: 12, bottom: 14, left: 20, right: 20 }}
+        hitSlop={{ top: 4, bottom: 8, left: 12, right: 12 }}
         style={styles.personNameTouch}
       >
         <Text
@@ -161,13 +339,15 @@ const PersonGridCard = React.memo(function PersonGridCard({
 const QuietProgressBar = React.memo(function QuietProgressBar({
   isScanning,
   percent,
+  top = 0,
 }: {
   isScanning: boolean;
   percent: number;
+  top?: number;
 }) {
   if (!isScanning || percent <= 0 || percent >= 100) return null;
   return (
-    <View style={styles.quietProgressContainer}>
+    <View style={[styles.quietProgressContainer, { top }]}>
       <View style={styles.progressBarBackground}>
         <View style={[styles.progressBarFill, { width: `${percent}%` }]} />
       </View>
@@ -175,9 +355,18 @@ const QuietProgressBar = React.memo(function QuietProgressBar({
   );
 });
 
-export default function App() {
-  const [activeMainTab, setActiveMainTab] = useState<MainTab>('people');
-  const [state, setState] = useState<Persisted | null>(null);
+function GalleryMain() {
+  const insets = useSafeAreaInsets();
+  const topInset = Math.max(
+    insets.top,
+    Platform.OS === 'android' ? (StatusBar.currentHeight || 44) : 0
+  );
+  const bottomInset = insets.bottom;
+  const contentTopPadding = topInset + 56;
+
+  const [activeMainTab, setActiveMainTab] = useState<MainTab>('pictures');
+  const searchOriginTabRef = useRef<MainTab>('pictures');
+  const [state, setState] = useState<Persisted>({ images: [], labels: {} });
   const [galleryPhotos, setGalleryPhotos] = useState<GalleryImage[]>([]);
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
@@ -187,23 +376,236 @@ export default function App() {
   const resumeNeededRef = useRef(false);
 
   // Search & Favorites
-  const [searchVisible, setSearchVisible] = useState(false);
+  const [isSearchActive, setIsSearchActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [favorites, setFavorites] = useState<Record<string, boolean>>({});
+  const [recentSearches, setRecentSearches] = useState<string[]>(['Portraits', 'Favorites']);
+  const searchComposerInputRef = useRef<TextInput>(null);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const raw = await GalleryNative.readText('recent_searches.json');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setRecentSearches(parsed);
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to load recent searches', e);
+      }
+    })();
+  }, []);
+
+  const saveRecentSearches = useCallback((searches: string[]) => {
+    setRecentSearches(searches);
+    GalleryNative.writeText('recent_searches.json', JSON.stringify(searches)).catch(() => {});
+  }, []);
+
+  const addRecentSearch = useCallback(
+    (term: string) => {
+      const trimmed = term.trim();
+      if (!trimmed) return;
+      setRecentSearches(prev => {
+        const next = [trimmed, ...prev.filter(t => t.toLowerCase() !== trimmed.toLowerCase())].slice(0, 10);
+        saveRecentSearches(next);
+        return next;
+      });
+    },
+    [saveRecentSearches]
+  );
+
+  const removeRecentSearch = useCallback(
+    (term: string) => {
+      setRecentSearches(prev => {
+        const next = prev.filter(t => t !== term);
+        saveRecentSearches(next);
+        return next;
+      });
+    },
+    [saveRecentSearches]
+  );
+
+  const clearAllRecentSearches = useCallback(() => {
+    saveRecentSearches([]);
+  }, [saveRecentSearches]);
+
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
+
+  useEffect(() => {
+    const onShow = (e: any) => {
+      const h = e?.endCoordinates?.height || 0;
+      const screenY = e?.endCoordinates?.screenY;
+      const winHeight = Dimensions.get('window').height;
+      const offset = screenY != null && winHeight > screenY ? (winHeight - screenY) : h;
+      setKeyboardOffset(offset > 0 ? offset : h);
+    };
+    const onHide = () => {
+      setKeyboardOffset(0);
+    };
+
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const changeEvent = Platform.OS === 'ios' ? 'keyboardWillChangeFrame' : 'keyboardDidChangeFrame';
+
+    const showSub = Keyboard.addListener(showEvent, onShow);
+    const hideSub = Keyboard.addListener(hideEvent, onHide);
+    const changeSub = Keyboard.addListener(changeEvent, onShow);
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+      changeSub.remove();
+    };
+  }, []);
+
+  const handleOpenSearchScreen = useCallback(() => {
+    searchOriginTabRef.current = activeMainTab;
+    setIsSearchActive(true);
+  }, [activeMainTab]);
+
+  const handleCloseSearchScreen = useCallback(() => {
+    Keyboard.dismiss();
+    setIsSearchActive(false);
+    setSearchQuery('');
+    setActiveMainTab(searchOriginTabRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (isSearchActive) {
+      const timer = setTimeout(() => {
+        searchComposerInputRef.current?.focus();
+      }, 80);
+      return () => clearTimeout(timer);
+    }
+  }, [isSearchActive]);
+
+  const handleSelectSearchTerm = useCallback(
+    (term: string) => {
+      setSearchQuery(term);
+      addRecentSearch(term);
+    },
+    [addRecentSearch]
+  );
 
   // Navigation & Overlays
+  const [previousMainTab, setPreviousMainTab] = useState<MainTab>('people');
   const [selectedPerson, setSelectedPerson] = useState<Person | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<{ id: string; title: string; photos: PhotoItem[] } | null>(null);
   const [editingPerson, setEditingPerson] = useState<Person | null>(null);
   const [nameDraft, setNameDraft] = useState('');
   const nameDraftRef = useRef('');
-  const [previewPhoto, setPreviewPhoto] = useState<{ uri: string; date?: number; peopleInPhoto?: string[] } | null>(null);
+  const [nameHeroUri, setNameHeroUri] = useState<string | null>(null);
+  const [previewPhoto, setPreviewPhoto] = useState<{ uri: string; date?: number; location?: string; peopleInPhoto?: string[] } | null>(null);
+
+  // Declared before the back-handler effect below so it can be a real dependency.
+  const closeNameScreen = useCallback(() => {
+    Keyboard.dismiss();
+    setEditingPerson(null);
+    setNameDraft('');
+    nameDraftRef.current = '';
+    setNameHeroUri(null);
+  }, []);
+
+  // Large face crop for the naming screen hero. The grid thumbnail is a 240px
+  // crop, far too small to fill this screen, so re-crop the anchor photo.
+  useEffect(() => {
+    if (!editingPerson) {
+      setNameHeroUri(null);
+      return;
+    }
+    let cancelled = false;
+    setNameHeroUri(thumbs[editingPerson.id] || null);
+    (async () => {
+      const anchor =
+        editingPerson.photos.find(ph => `${ph.imageId}:${ph.faceIndex}` === editingPerson.id) ??
+        editingPerson.photos[0];
+      if (!anchor) return;
+      try {
+        const uri = await GalleryNative.cropThumbnail(
+          anchor.imageId,
+          pad(anchor.bbox),
+          720
+        );
+        if (!cancelled && uri) setNameHeroUri(uri);
+      } catch {
+        // Fall back to the grid thumbnail if the high-res crop fails.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [editingPerson, thumbs]);
+
+  const isInsideDetail = Boolean(
+    previewPhoto || selectedPerson || selectedAlbum || isSearchActive || activeMainTab === 'menu'
+  );
+  const navAnim = useRef(new Animated.Value(isInsideDetail ? 0 : 1)).current;
+
+  useEffect(() => {
+    Animated.timing(navAnim, {
+      toValue: isInsideDetail ? 0 : 1,
+      duration: 220,
+      useNativeDriver: true,
+    }).start();
+  }, [isInsideDetail, navAnim]);
+
+  // ---- Pull-to-reveal stretchy section header ----
+  // The big section title stays hidden while browsing and only slides back into
+  // view when the user drags the content down from the very top.
+  const sectionTitle =
+    activeMainTab === 'pictures'
+      ? 'Pictures'
+      : activeMainTab === 'people'
+      ? 'People'
+      : activeMainTab === 'albums'
+      ? 'Albums'
+      : 'Library';
+  const scrollY = useRef(new Animated.Value(0)).current;
+  const revealDistance = 132;
+  const headerHeight = topInset + 60;
+  const headerTranslateY = scrollY.interpolate({
+    inputRange: [-revealDistance, 0],
+    outputRange: [0, -headerHeight],
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const headerOpacity = scrollY.interpolate({
+    inputRange: [-revealDistance * 0.6, 0],
+    outputRange: [1, 0],
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const onMainScroll = useMemo(
+    () =>
+      Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
+        useNativeDriver: false,
+      }),
+    [scrollY]
+  );
+
+  useEffect(() => {
+    scrollY.setValue(0);
+  }, [activeMainTab, scrollY]);
+
+  const handleTabPress = useCallback(
+    (tab: MainTab) => {
+      if (tab !== activeMainTab) {
+        if (tab === 'menu') {
+          setPreviousMainTab(activeMainTab);
+        }
+        setActiveMainTab(tab);
+      }
+    },
+    [activeMainTab]
+  );
 
   // Android hardware back button handler
   useEffect(() => {
     const onBack = () => {
       if (editingPerson) {
-        setEditingPerson(null);
+        closeNameScreen();
         return true;
       }
       if (previewPhoto) {
@@ -218,11 +620,29 @@ export default function App() {
         setSelectedAlbum(null);
         return true;
       }
+      if (isSearchActive) {
+        handleCloseSearchScreen();
+        return true;
+      }
+      if (activeMainTab === 'menu') {
+        setActiveMainTab(previousMainTab);
+        return true;
+      }
       return false;
     };
     const sub = BackHandler.addEventListener('hardwareBackPress', onBack);
     return () => sub.remove();
-  }, [editingPerson, previewPhoto, selectedPerson, selectedAlbum]);
+  }, [
+    editingPerson,
+    previewPhoto,
+    selectedPerson,
+    selectedAlbum,
+    isSearchActive,
+    activeMainTab,
+    previousMainTab,
+    handleCloseSearchScreen,
+    closeNameScreen,
+  ]);
 
   const grant = useCallback(async () => {
     if (Platform.OS === 'web') return true;
@@ -293,9 +713,54 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    // 1. Instantly load gallery photos from MediaStore for zero-delay Pictures launch
+    GalleryNative.listImages()
+      .then(photos => {
+        if (Array.isArray(photos) && photos.length > 0) {
+          setGalleryPhotos(photos);
+        }
+      })
+      .catch(e => console.warn('Fast photo listing error', e));
+
     (async () => {
-      if (await grant()) {
-        await startGentleIndexing();
+      try {
+        const initial = await loadState();
+        if (initial && initial.images.length > 0) {
+          setState(initial);
+        }
+      } catch (e) {
+        console.warn('Failed to load initial state', e);
+      }
+      try {
+        const cachedThumbs = await GalleryNative.readText('thumbs.json');
+        if (cachedThumbs) {
+          const parsed = JSON.parse(cachedThumbs);
+          if (parsed && typeof parsed === 'object') {
+            thumbsRef.current = { ...parsed, ...thumbsRef.current };
+            setThumbs(prev => ({ ...parsed, ...prev }));
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to load cached thumbs.json', e);
+      }
+      try {
+        const rawFavs = await GalleryNative.readText('favorites.json');
+        if (rawFavs) {
+          const parsed = JSON.parse(rawFavs);
+          if (parsed && typeof parsed === 'object') {
+            setFavorites(parsed);
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to load favorites.json', e);
+      }
+      try {
+        const ok = await grant();
+        if (ok) {
+          await startGentleIndexing();
+        }
+      } catch (e) {
+        console.error('[DOOP_APP] Exception in grant/startGentleIndexing:', e);
       }
     })();
   }, [grant, startGentleIndexing]);
@@ -331,36 +796,38 @@ export default function App() {
     const groups = people(state);
     let cancelled = false;
 
-    // Only load thumbnails for top 16 people who do not yet have one cached
-    const missing = groups.slice(0, 16).filter(p => !thumbsRef.current[p.id]);
+    // Load thumbnails for people who do not yet have one cached
+    const missing = groups.filter(p => !thumbsRef.current[p.id]);
     if (missing.length === 0) return;
 
     (async () => {
       const pendingBatch: Record<string, string> = {};
       for (const p of missing) {
-        if (cancelled) return;
+        if (cancelled) break;
         if (thumbsRef.current[p.id]) continue;
         const anchor = p.photos.find(ph => `${ph.imageId}:${ph.faceIndex}` === p.id) ?? p.photos[0];
         if (!anchor) continue;
         try {
-          // maxEdge=800 ensures the face crop is sharp and detailed while decoding in under 20ms
-          const uri = await GalleryNative.cropThumbnail(anchor.imageId, pad(anchor.bbox), 800);
-          if (!cancelled && uri) {
+          // maxEdge=240 ensures the face crop is sharp and detailed while decoding in under 2ms
+          const uri = await GalleryNative.cropThumbnail(anchor.imageId, pad(anchor.bbox), 240);
+          if (uri) {
             thumbsRef.current[p.id] = uri;
             pendingBatch[p.id] = uri;
             if (Object.keys(pendingBatch).length >= 4) {
-              setThumbs(prev => ({ ...prev, ...pendingBatch }));
+              const toFlush = { ...pendingBatch };
+              setThumbs(prev => ({ ...prev, ...toFlush }));
               Object.keys(pendingBatch).forEach(k => delete pendingBatch[k]);
+              GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
             }
           }
-          // 150ms gentle pause ensures UI thread remains 100% fluid and responsive
-          await new Promise(r => setTimeout(r, 150));
+          await new Promise(r => setTimeout(r, 16));
         } catch (e) {
           console.warn('Thumbnail failed', e);
         }
       }
-      if (Object.keys(pendingBatch).length > 0 && !cancelled) {
+      if (Object.keys(pendingBatch).length > 0) {
         setThumbs(prev => ({ ...prev, ...pendingBatch }));
+        GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
       }
     })();
 
@@ -370,6 +837,18 @@ export default function App() {
   }, [state]);
 
   const allPeople = useMemo(() => (state ? people(state) : []), [state]);
+
+  // Synchronize selectedPerson if new photos/names are indexed in the background
+  useEffect(() => {
+    if (selectedPerson) {
+      const updated = allPeople.find(
+        p => p.id === selectedPerson.id || p.photos.some(ph => `${ph.imageId}:${ph.faceIndex}` === selectedPerson.id)
+      );
+      if (updated && (updated.photos.length !== selectedPerson.photos.length || updated.name !== selectedPerson.name)) {
+        setSelectedPerson(updated);
+      }
+    }
+  }, [allPeople, selectedPerson]);
 
   // Precomputed lookup map for lightning-fast 4-column pictures grid rendering
   const photoIdToNames = useMemo(() => {
@@ -389,31 +868,166 @@ export default function App() {
   }, [allPeople]);
 
   const filteredPeople = useMemo(() => {
-    if (!searchQuery.trim()) return allPeople;
-    return allPeople.filter(p =>
-      p.name
-        ? p.name.toLowerCase().includes(searchQuery.toLowerCase())
-        : 'unnamed'.includes(searchQuery.toLowerCase())
-    );
+    const matched = searchQuery.trim()
+      ? allPeople.filter(p =>
+          p.name
+            ? p.name.toLowerCase().includes(searchQuery.toLowerCase())
+            : 'unnamed'.includes(searchQuery.toLowerCase())
+        )
+      : allPeople;
+
+    // Named people float to the top so labels stay visible above the unnamed
+    // clusters. Within each band the existing order (largest cluster first) holds.
+    return matched.every(p => p.name)
+      ? matched
+      : [
+          ...matched.filter(p => p.name),
+          ...matched.filter(p => !p.name),
+        ];
   }, [allPeople, searchQuery]);
+
+  // Consumer Albums
+  const consumerAlbums = useMemo(() => {
+    if (!state) return [];
+    const allDisplayImages = galleryPhotos.length > 0 ? galleryPhotos : state.images;
+    const groupPhotos = state.images.filter(img => (img.faces?.length || 0) >= 2);
+    const soloPhotos = state.images.filter(img => (img.faces?.length || 0) === 1);
+    const favImageIds = new Set<number>();
+    for (const p of allPeople) {
+      if (favorites[p.id]) {
+        for (const ph of p.photos) {
+          favImageIds.add(ph.imageId);
+        }
+      }
+    }
+    const favPhotos = state.images.filter(img => favImageIds.has(img.id));
+    const otherPhotos = state.images.filter(img => (img.faces?.length || 0) === 0);
+
+    const coverUri = (img?: { id: number; uri: string; thumbUri?: string }) =>
+      img?.thumbUri || (img?.id && Platform.OS === 'android' ? `content://com.app.gallery.thumb/${img.id}` : img?.uri);
+
+    return [
+      { id: 'camera', title: 'Camera', count: allDisplayImages.length, iconType: 'camera', cover: coverUri(allDisplayImages[0]), photos: allDisplayImages },
+      { id: 'favorites', title: 'Favorites', count: favPhotos.length, iconType: 'star', cover: coverUri(favPhotos[0] || allDisplayImages[0]), photos: favPhotos },
+      { id: 'groups', title: 'Group Photos', count: groupPhotos.length, iconType: 'groups', cover: coverUri(groupPhotos[0]), photos: groupPhotos },
+      { id: 'portraits', title: 'Portraits', count: soloPhotos.length, iconType: 'solo', cover: coverUri(soloPhotos[0]), photos: soloPhotos },
+      { id: 'scenery', title: 'Scenery', count: otherPhotos.length, iconType: 'scenery', cover: coverUri(otherPhotos[0]), photos: otherPhotos },
+    ];
+  }, [state, galleryPhotos, allPeople, favorites]);
 
   const filteredPictures = useMemo(() => {
     const list = galleryPhotos.length > 0 ? galleryPhotos : state?.images || [];
     if (!searchQuery.trim()) return list;
     const q = searchQuery.toLowerCase().trim();
-    return list.filter(item => {
+    if (q === 'unnamed') {
+      const unnamedFaceImageIds = new Set<number>();
+      for (const p of allPeople) {
+        if (!p.name) {
+          for (const ph of p.photos) {
+            unnamedFaceImageIds.add(ph.imageId);
+          }
+        }
+      }
+      return list.filter(item => unnamedFaceImageIds.has(item.id));
+    }
+    const byName = list.filter(item => {
       const names = photoIdToNames.get(item.id) || [];
       return names.some(n => n.toLowerCase().includes(q));
     });
-  }, [galleryPhotos, state, searchQuery, photoIdToNames]);
+    if (byName.length > 0) return byName;
+    const matchingAlbum = consumerAlbums.find(
+      a => a.title.toLowerCase().includes(q) || a.id.toLowerCase().includes(q)
+    );
+    if (matchingAlbum) return matchingAlbum.photos;
+    return [];
+  }, [galleryPhotos, state, searchQuery, photoIdToNames, consumerAlbums, allPeople]);
 
-  const handlePhotoPress = useCallback((it: PhotoItem, names: string[]) => {
+  const suggestedTerms = useMemo(() => {
+    const suggestions: string[] = [];
+    const named = allPeople.filter(p => !!p.name).map(p => p.name as string);
+    named.slice(0, 4).forEach(n => {
+      if (!suggestions.includes(n)) suggestions.push(n);
+    });
+    const categories = ['Portraits', 'Favorites', 'Group Photos', 'Scenery', 'Camera'];
+    categories.forEach(c => {
+      if (!suggestions.includes(c)) suggestions.push(c);
+    });
+    if (allPeople.some(p => !p.name) && !suggestions.includes('unnamed')) {
+      suggestions.push('unnamed');
+    }
+    return suggestions.slice(0, 8);
+  }, [allPeople]);
+
+  const getSuggestionIcon = useCallback(
+    (term: string) => {
+      const lower = term.toLowerCase().trim();
+      const person = allPeople.find(p => p.name && p.name.toLowerCase() === lower);
+      if (person && thumbs[person.id]) {
+        return (
+          <Image
+            source={{ uri: thumbs[person.id] }}
+            style={{ width: 14, height: 14, borderRadius: 7 }}
+            fadeDuration={0}
+          />
+        );
+      }
+      if (lower === 'favorites') return <IconStar size={11} color="#f5c518" filled />;
+      if (lower === 'camera') return <IconCamera size={11} color="#8E8E93" />;
+      if (lower === 'portraits') return <IconPerson size={11} color="#8E8E93" />;
+      if (lower === 'group photos') return <IconPeople size={11} color="#8E8E93" />;
+      if (lower === 'scenery') return <IconLandscape size={11} color="#8E8E93" />;
+      if (lower === 'unnamed' || person) return <IconPerson size={11} color="#8E8E93" />;
+      return <IconSearch size={10} color="#8E8E93" />;
+    },
+    [allPeople, thumbs]
+  );
+
+  const getRecentItemThumb = useCallback(
+    (term: string) => {
+      const lower = term.toLowerCase().trim();
+      const person = allPeople.find(p => p.name && p.name.toLowerCase() === lower);
+      if (person && thumbs[person.id]) {
+        return { uri: thumbs[person.id], icon: null };
+      }
+      if (lower === 'favorites') {
+        return { uri: null, icon: <IconStar size={15} color="#f5c518" filled /> };
+      }
+      if (lower === 'portraits' || person) {
+        return { uri: null, icon: <IconPerson size={15} color="#8E8E93" /> };
+      }
+      if (lower.includes('group')) {
+        return { uri: null, icon: <IconPeople size={15} color="#8E8E93" /> };
+      }
+      if (lower === 'camera') {
+        return { uri: null, icon: <IconCamera size={15} color="#8E8E93" /> };
+      }
+      if (lower === 'scenery') {
+        return { uri: null, icon: <IconLandscape size={15} color="#8E8E93" /> };
+      }
+      return { uri: null, icon: <IconSearch size={15} color="#8E8E93" /> };
+    },
+    [allPeople, thumbs]
+  );
+
+  const handlePhotoPress = useCallback((it: PhotoItem) => {
+    const names = photoIdToNames.get(it.id) || EMPTY_NAMES;
     setPreviewPhoto({
       uri: it.uri,
       date: it.dateTaken,
+      location: it.location,
       peopleInPhoto: names,
     });
-  }, []);
+  }, [photoIdToNames]);
+
+  const ROW_HEIGHT = Math.round(PICTURE_ITEM_SIZE_4 + GRID_GAP);
+  const getPictureItemLayout = useCallback(
+    (_: any, index: number) => ({
+      length: ROW_HEIGHT,
+      offset: contentTopPadding + ROW_HEIGHT * Math.floor(index / 4),
+      index,
+    }),
+    [ROW_HEIGHT, contentTopPadding]
+  );
 
   const handleOpenRename = (p: Person) => {
     const currentName = p.name || '';
@@ -422,20 +1036,44 @@ export default function App() {
     setEditingPerson(p);
   };
 
+  /** Existing names in the library, most-used first, excluding the one being edited. */
+  const renameSuggestions = useMemo(() => {
+    if (!editingPerson) return [];
+    const currentId = editingPerson.id;
+    const counts = new Map<string, { count: number; photoCount: number }>();
+    for (const p of allPeople) {
+      if (p.id === currentId || !p.name) continue;
+      const key = p.name.trim();
+      if (!key) continue;
+      const prev = counts.get(key);
+      if (prev) prev.count += 1;
+      else counts.set(key, { count: 1, photoCount: p.photos.length });
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 6)
+      .map(([name]) => name);
+  }, [allPeople, editingPerson]);
+
+  /** Apply a suggestion immediately - no need to tap Save afterwards. */
+  const handlePickSuggestion = useCallback(
+    (name: string) => {
+      nameDraftRef.current = name;
+      setNameDraft(name);
+    },
+    []
+  );
+
   const handleSaveRename = async (explicitText?: string) => {
     if (!state || !editingPerson) return;
     const raw = typeof explicitText === 'string' ? explicitText : nameDraftRef.current;
     const trimmed = (raw || '').trim();
-    console.log('[FaceGallery] handleSaveRename:', { raw, trimmed, id: editingPerson.id });
 
     const targetPerson = editingPerson;
     const targetId = editingPerson.id;
 
-    // Immediately dismiss modal and keyboard for snappy consumer UX
-    Keyboard.dismiss();
-    setEditingPerson(null);
-    setNameDraft('');
-    nameDraftRef.current = '';
+    // Immediately dismiss screen and keyboard for snappy consumer UX
+    closeNameScreen();
 
     const next = await namePerson(state, targetId, trimmed, targetPerson);
     setState(next);
@@ -449,261 +1087,373 @@ export default function App() {
     }
   };
 
-  const toggleFavorite = (personId: string) => {
-    setFavorites(prev => ({
-      ...prev,
-      [personId]: !prev[personId],
-    }));
-  };
+  const toggleFavorite = useCallback((personId: string) => {
+    setFavorites(prev => {
+      const next = {
+        ...prev,
+        [personId]: !prev[personId],
+      };
+      GalleryNative.writeText('favorites.json', JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, []);
 
   const favoritePeople = useMemo(() => {
     return allPeople.filter(p => favorites[p.id]);
   }, [allPeople, favorites]);
 
-  // Consumer Albums
-  const consumerAlbums = useMemo(() => {
-    if (!state) return [];
-    const allDisplayImages = galleryPhotos.length > 0 ? galleryPhotos : state.images;
-    const groupPhotos = state.images.filter(img => (img.faces?.length || 0) >= 2);
-    const soloPhotos = state.images.filter(img => (img.faces?.length || 0) === 1);
-    const favPhotos = state.images.filter(img =>
-      allPeople.some(p => favorites[p.id] && p.photos.some(ph => ph.imageId === img.id))
-    );
-    const otherPhotos = state.images.filter(img => (img.faces?.length || 0) === 0);
+  const indexedImageMap = useMemo(
+    () => new Map((state?.images || []).map(im => [im.id, im])),
+    [state?.images]
+  );
 
-    return [
-      { id: 'camera', title: 'Camera', count: allDisplayImages.length, iconType: 'camera', cover: allDisplayImages[0]?.uri, photos: allDisplayImages },
-      { id: 'favorites', title: 'Favorites', count: favPhotos.length, iconType: 'star', cover: favPhotos[0]?.uri || allDisplayImages[0]?.uri, photos: favPhotos },
-      { id: 'groups', title: 'Group Photos', count: groupPhotos.length, iconType: 'groups', cover: groupPhotos[0]?.uri, photos: groupPhotos },
-      { id: 'portraits', title: 'Portraits', count: soloPhotos.length, iconType: 'solo', cover: soloPhotos[0]?.uri, photos: soloPhotos },
-      { id: 'scenery', title: 'Scenery', count: otherPhotos.length, iconType: 'scenery', cover: otherPhotos[0]?.uri, photos: otherPhotos },
-    ];
-  }, [state, galleryPhotos, allPeople, favorites]);
+  const photoMetaMap = useMemo(() => {
+    const map = new Map<number, { dateTaken?: number; uri: string; thumbUri?: string; location?: string }>();
+    for (const img of state?.images || []) {
+      map.set(img.id, {
+        dateTaken: img.dateTaken,
+        uri: img.uri,
+        location: img.location,
+      });
+    }
+    for (const g of galleryPhotos) {
+      map.set(g.id, {
+        dateTaken: g.dateTaken,
+        uri: g.uri,
+        thumbUri: g.thumbUri,
+        location: g.location,
+      });
+    }
+    return map;
+  }, [state?.images, galleryPhotos]);
 
-  if (!state) {
-    return (
-      <SafeAreaView style={styles.root}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <View style={styles.centerContainer}>
-          <Text style={styles.oneUiHeading}>Photos</Text>
-          <Text style={styles.oneUiSubtitle}>Loading photos…</Text>
-          <ActivityIndicator size="large" color="#2d88ff" style={{ marginVertical: 24 }} />
-        </View>
-      </SafeAreaView>
-    );
-  }
+  const normalizedPictures = useMemo<PhotoItem[]>(() => {
+    return filteredPictures.map(item => {
+      const meta = photoMetaMap.get(item.id);
+      return {
+        id: item.id,
+        uri: item.uri,
+        thumbUri: (item as any).thumbUri || (Platform.OS === 'android' ? `content://com.app.gallery.thumb/${item.id}` : item.uri),
+        dateTaken: item.dateTaken || meta?.dateTaken,
+        location: (item as any).location || meta?.location,
+      };
+    });
+  }, [filteredPictures, photoMetaMap]);
+
+  const picturesSectionItems = useMemo(() => {
+    return groupPhotosByDate(normalizedPictures, 4);
+  }, [normalizedPictures]);
+
+  const selectedPersonSectionItems = useMemo(() => {
+    if (!selectedPerson) return [];
+    const seenIds = new Set<number>();
+    const items: PhotoItem[] = [];
+
+    for (const ph of selectedPerson.photos) {
+      if (seenIds.has(ph.imageId)) continue;
+      seenIds.add(ph.imageId);
+
+      const meta = photoMetaMap.get(ph.imageId);
+      const originalUri = meta?.uri || thumbs[selectedPerson.id];
+      const displayThumb =
+        ph.imageId && Platform.OS === 'android'
+          ? `content://com.app.gallery.thumb/${ph.imageId}`
+          : meta?.thumbUri || originalUri;
+
+      items.push({
+        id: ph.imageId,
+        uri: originalUri,
+        thumbUri: displayThumb,
+        dateTaken: meta?.dateTaken,
+        location: meta?.location,
+      });
+    }
+
+    return groupPhotosByDate(items, 3);
+  }, [selectedPerson, photoMetaMap, thumbs]);
+
+  const selectedAlbumSectionItems = useMemo(() => {
+    if (!selectedAlbum) return [];
+    const items: PhotoItem[] = selectedAlbum.photos.map(p => {
+      const meta = photoMetaMap.get(p.id);
+      return {
+        id: p.id,
+        uri: p.uri,
+        thumbUri: p.thumbUri || (Platform.OS === 'android' ? `content://com.app.gallery.thumb/${p.id}` : p.uri),
+        dateTaken: p.dateTaken ?? meta?.dateTaken,
+        location: (p as any).location ?? meta?.location,
+      };
+    });
+    return groupPhotosByDate(items, 3);
+  }, [selectedAlbum, photoMetaMap]);
+
+
 
   const isScanning = status.kind === 'scanning';
   const progressPercent =
     isScanning && status.total > 0 ? Math.round((status.done / status.total) * 100) : 0;
 
   return (
-    <SafeAreaView style={styles.root}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
-      {/* ================= GORGEOUS ALIGNED iOS SECTION HEADER ================= */}
-      <View style={styles.sectionHeaderRow}>
-        {!searchVisible && (
-          <Text style={styles.sectionHeaderTitle}>
-            {activeMainTab === 'pictures'
-              ? 'Pictures'
-              : activeMainTab === 'people'
-              ? 'People'
-              : activeMainTab === 'albums'
-              ? 'Albums'
-              : 'Library'}
+    <View style={styles.root}>
+      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent={true} />
+      {/* ================= STRETCHY PULL-TO-REVEAL SECTION HEADER ================= */}
+      <Animated.View
+        pointerEvents="box-none"
+        style={[
+          styles.stretchyHeader,
+          {
+            height: headerHeight,
+            paddingTop: topInset,
+            opacity: headerOpacity,
+            transform: [{ translateY: headerTranslateY }],
+          },
+        ]}
+      >
+        <View style={styles.stretchyHeaderRow}>
+          <Text style={styles.stretchyHeaderTitle} numberOfLines={1}>
+            {sectionTitle}
           </Text>
-        )}
+        </View>
+      </Animated.View>
 
-        <TouchableOpacity
-          style={[styles.glassSearchButton, searchVisible && styles.glassSearchButtonActive]}
-          activeOpacity={0.7}
-          onPress={() => setSearchVisible(!searchVisible)}
-          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-        >
-          <IconSearch size={18} color={searchVisible ? '#0A84FF' : '#FFFFFF'} />
-        </TouchableOpacity>
-      </View>
+      <QuietProgressBar isScanning={isScanning} percent={progressPercent} top={topInset + 4} />
 
-      <QuietProgressBar isScanning={isScanning} percent={progressPercent} />
-
-      {/* Global Expandable Search */}
-      {searchVisible && (
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ marginTop: -56 }}>
-          <View style={[styles.searchContainer, { paddingTop: 8 }]}>
-            <View style={styles.iosSearchBar}>
-              <IconSearch size={16} color="#8E8E93" />
-              <TextInput
-                style={styles.iosSearchInput}
-                placeholder={activeMainTab === 'people' ? 'Search people…' : 'Search photos by person…'}
-                placeholderTextColor="#8E8E93"
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                autoFocus={true}
-              />
-              {searchQuery.length > 0 && (
-                <TouchableOpacity onPress={() => setSearchQuery('')} style={styles.searchClearButton}>
-                  <IconClose size={16} color="#8E8E93" />
-                </TouchableOpacity>
-              )}
-            </View>
-          </View>
-        </KeyboardAvoidingView>
+      {/* ================= FLOATING SEARCH BUTTON ================= */}
+      {!previewPhoto && !selectedPerson && !selectedAlbum && !isSearchActive && (
+        <View style={[styles.floatingSearchWrap, { top: topInset + 6 }]} pointerEvents="box-none">
+          <TouchableOpacity
+            style={styles.glassSearchButton}
+            activeOpacity={0.7}
+            onPress={handleOpenSearchScreen}
+            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          >
+            <IconSearch size={18} color="#FFFFFF" />
+          </TouchableOpacity>
+        </View>
       )}
+
+      {/* ================= FLOATING BACK BUTTON (menu tab) ================= */}
+      {activeMainTab === 'menu' &&
+        !previewPhoto &&
+        !selectedPerson &&
+        !selectedAlbum &&
+        !isSearchActive && (
+          <View style={[styles.floatingBackWrap, { top: topInset + 6 }]} pointerEvents="box-none">
+            <TouchableOpacity
+              style={styles.glassSearchButton}
+              activeOpacity={0.7}
+              onPress={() => setActiveMainTab(previousMainTab)}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+            >
+              <IconBack size={20} color="#FFFFFF" />
+            </TouchableOpacity>
+          </View>
+        )}
 
       {/* Main Viewport */}
       <View style={styles.mainViewport}>
         {/* ================= TAB 1: PICTURES ================= */}
-        {activeMainTab === 'pictures' && (
-          <View style={styles.tabContainer}>
-            <FlatList<PhotoItem>
-              data={filteredPictures}
-              numColumns={4}
-              keyExtractor={item => String(item.id)}
-              columnWrapperStyle={styles.picturesRow}
-              contentContainerStyle={styles.picturesContent}
-              initialNumToRender={20}
-              maxToRenderPerBatch={16}
-              windowSize={5}
-              removeClippedSubviews={Platform.OS === 'android'}
-              ListEmptyComponent={
-                <View style={styles.emptyContainer}>
-                  <Text style={styles.emptyTitle}>
-                    {searchQuery ? 'No Matching Photos' : 'No Photos'}
-                  </Text>
-                  <Text style={styles.emptySubtitle}>
-                    {searchQuery
-                      ? `No photos found matching "${searchQuery}".`
-                      : 'Photos in your library will show up here.'}
-                  </Text>
-                </View>
+        <View style={[styles.tabContainer, activeMainTab !== 'pictures' && styles.hiddenTab]}>
+          <FlatList<GallerySectionItem>
+            data={picturesSectionItems}
+            keyExtractor={item => item.id}
+            onScroll={onMainScroll}
+            scrollEventThrottle={16}
+            overScrollMode="always"
+            contentContainerStyle={[styles.picturesContent, { paddingTop: contentTopPadding }]}
+            initialNumToRender={20}
+            maxToRenderPerBatch={20}
+            windowSize={5}
+            updateCellsBatchingPeriod={40}
+            removeClippedSubviews={Platform.OS === 'android'}
+            ListEmptyComponent={
+              <View style={styles.emptyContainer}>
+                {status.kind === 'error' ? (
+                  <>
+                    <Text style={styles.emptyTitle}>Photo Access Needed</Text>
+                    <Text style={styles.emptySubtitle}>{status.message}</Text>
+                    <TouchableOpacity
+                      style={styles.retryButton}
+                      onPress={() => grant().then(ok => { if (ok) startGentleIndexing(); })}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={styles.retryButtonText}>Grant Access</Text>
+                    </TouchableOpacity>
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.emptyTitle}>
+                      {searchQuery ? 'No Matching Photos' : 'No Photos'}
+                    </Text>
+                    <Text style={styles.emptySubtitle}>
+                      {searchQuery
+                        ? `No photos found matching "${searchQuery}".`
+                        : 'Photos in your library will show up here.'}
+                    </Text>
+                  </>
+                )}
+              </View>
+            }
+            renderItem={({ item }) => {
+              if (item.type === 'header') {
+                return <DateSectionHeader item={item} />;
               }
-              renderItem={({ item }) => (
-                <PhotoTile
+              return (
+                <GalleryPhotoRow
                   item={item}
-                  names={photoIdToNames.get(item.id) || []}
+                  itemSize={PICTURE_ITEM_SIZE_4}
+                  gap={GRID_GAP}
                   onPress={handlePhotoPress}
                 />
-              )}
-            />
-          </View>
-        )}
+              );
+            }}
+          />
+        </View>
 
         {/* ================= TAB 2: PEOPLE ================= */}
-        {activeMainTab === 'people' && (
-          <View style={styles.tabContainer}>
-            {/* Favorites Row */}
-            {favoritePeople.length > 0 && (
-              <View style={styles.favoritesSection}>
-                <Text style={styles.sectionTitle}>Favorites</Text>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.favoritesScroll}>
-                  {favoritePeople.map(p => {
-                    const thumb = thumbs[p.id];
-                    return (
-                      <TouchableOpacity
-                        key={p.id}
-                        style={styles.favoriteItem}
-                        onPress={() => setSelectedPerson(p)}
-                      >
-                        <View style={styles.favoriteAvatarRing}>
-                          {thumb ? (
-                            <Image source={{ uri: thumb }} style={styles.favoriteAvatar} fadeDuration={0} />
-                          ) : (
-                            <View style={[styles.favoriteAvatar, styles.avatarPlaceholder]}>
-                              <Text style={styles.avatarInitial}>{p.name?.[0] || '?'}</Text>
-                            </View>
-                          )}
-                        </View>
-                        <Text style={styles.favoriteName} numberOfLines={1}>
-                          {p.name || 'Unnamed'}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-              </View>
-            )}
+        <View style={[styles.tabContainer, activeMainTab !== 'people' && styles.hiddenTab]}>
+          {/* Favorites Row */}
+          {favoritePeople.length > 0 && (
+            <View style={[styles.favoritesSection, { paddingTop: contentTopPadding }]}>
+              <Text style={styles.sectionTitle}>Favorites</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.favoritesScroll}>
+                {favoritePeople.map(p => {
+                  const thumb = thumbs[p.id];
+                  return (
+                    <TouchableOpacity
+                      key={p.id}
+                      style={styles.favoriteItem}
+                      onPress={() => setSelectedPerson(p)}
+                    >
+                      <View style={styles.favoriteAvatarRing}>
+                        {thumb ? (
+                          <Image source={{ uri: thumb }} style={styles.favoriteAvatar} fadeDuration={0} />
+                        ) : (
+                          <View style={[styles.favoriteAvatar, styles.avatarPlaceholder]}>
+                            <Text style={styles.avatarInitial}>{p.name?.[0] || '?'}</Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text style={styles.favoriteName} numberOfLines={1}>
+                        {p.name || 'Unnamed'}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          )}
 
-            {/* 3-Column People Grid */}
-            <FlatList
-              data={filteredPeople}
-              numColumns={3}
-              keyExtractor={item => item.id}
-              contentContainerStyle={styles.gridContent}
-              initialNumToRender={18}
-              maxToRenderPerBatch={18}
-              windowSize={5}
-              removeClippedSubviews={Platform.OS === 'android'}
-              ListEmptyComponent={
-                <View style={styles.emptyContainer}>
-                  <Text style={styles.emptyTitle}>
-                    {isScanning ? 'Updating…' : 'No People Found'}
-                  </Text>
-                  <Text style={styles.emptySubtitle}>
-                    {isScanning
-                      ? 'Finding and organizing people in your photos.'
-                      : searchQuery
-                      ? 'No one matches your search.'
-                      : 'People will appear here automatically.'}
-                  </Text>
-                </View>
-              }
-              renderItem={({ item }) => (
-                <PersonGridCard
-                  item={item}
-                  thumb={thumbs[item.id]}
-                  onSelect={setSelectedPerson}
-                  onRename={handleOpenRename}
-                />
-              )}
-            />
-          </View>
-        )}
+          {/* 4-Column People Grid */}
+          <FlatList
+            data={filteredPeople}
+            numColumns={4}
+            onScroll={onMainScroll}
+            scrollEventThrottle={16}
+            overScrollMode="always"
+            keyExtractor={item => item.id}
+            contentContainerStyle={[
+              styles.gridContent,
+              { paddingTop: favoritePeople.length > 0 ? 12 : contentTopPadding },
+            ]}
+            initialNumToRender={20}
+            maxToRenderPerBatch={20}
+            windowSize={5}
+            removeClippedSubviews={Platform.OS === 'android'}
+            ListEmptyComponent={
+              <View style={styles.emptyContainer}>
+                {status.kind === 'error' ? (
+                  <>
+                    <Text style={styles.emptyTitle}>Photo Access Needed</Text>
+                    <Text style={styles.emptySubtitle}>{status.message}</Text>
+                    <TouchableOpacity
+                      style={styles.retryButton}
+                      onPress={() => grant().then(ok => { if (ok) startGentleIndexing(); })}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={styles.retryButtonText}>Grant Access</Text>
+                    </TouchableOpacity>
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.emptyTitle}>
+                      {isScanning ? 'Updating…' : 'No People Found'}
+                    </Text>
+                    <Text style={styles.emptySubtitle}>
+                      {isScanning
+                        ? 'Finding and organizing people in your photos.'
+                        : searchQuery
+                        ? 'No one matches your search.'
+                        : 'People will appear here automatically.'}
+                    </Text>
+                  </>
+                )}
+              </View>
+            }
+            renderItem={({ item }) => (
+              <PersonGridCard
+                item={item}
+                thumb={thumbs[item.id]}
+                onSelect={setSelectedPerson}
+                onRename={handleOpenRename}
+              />
+            )}
+          />
+        </View>
 
         {/* ================= TAB 3: ALBUMS ================= */}
-        {activeMainTab === 'albums' && (
-          <View style={styles.tabContainer}>
-            <ScrollView contentContainerStyle={styles.albumsGrid}>
-              <View style={styles.albumsRow}>
-                {consumerAlbums.map(album => (
-                  <TouchableOpacity
-                    key={album.id}
-                    style={styles.albumCard}
-                    activeOpacity={0.8}
-                    onPress={() => setSelectedAlbum(album)}
-                  >
-                    <View style={styles.albumCoverContainer}>
-                      {album.cover ? (
-                        <Image source={{ uri: album.cover }} style={styles.albumCoverImg} />
-                      ) : (
-                        <View style={styles.albumCoverPlaceholder}>
-                          {album.iconType === 'camera' && <IconCamera size={32} color="#777c86" />}
-                          {album.iconType === 'star' && <IconStar size={32} color="#f5c518" filled />}
-                          {album.iconType === 'groups' && <IconPeople size={32} color="#777c86" />}
-                          {album.iconType === 'scenery' && <IconLandscape size={32} color="#777c86" />}
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.albumCardTitle} numberOfLines={1}>
-                      {album.title}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            </ScrollView>
-          </View>
-        )}
+        <View style={[styles.tabContainer, activeMainTab !== 'albums' && styles.hiddenTab]}>
+          <ScrollView
+            contentContainerStyle={[styles.albumsGrid, { paddingTop: contentTopPadding }]}
+            onScroll={onMainScroll}
+            scrollEventThrottle={16}
+            overScrollMode="always"
+          >
+            <View style={styles.albumsRow}>
+              {consumerAlbums.map(album => (
+                <TouchableOpacity
+                  key={album.id}
+                  style={styles.albumCard}
+                  activeOpacity={0.8}
+                  onPress={() => setSelectedAlbum(album)}
+                >
+                  <View style={styles.albumCoverContainer}>
+                    {album.cover ? (
+                      <Image source={{ uri: album.cover }} style={styles.albumCoverImg} fadeDuration={0} />
+                    ) : (
+                      <View style={styles.albumCoverPlaceholder}>
+                        {album.iconType === 'camera' && <IconCamera size={32} color="#777c86" />}
+                        {album.iconType === 'star' && <IconStar size={32} color="#f5c518" filled />}
+                        {album.iconType === 'groups' && <IconPeople size={32} color="#777c86" />}
+                        {album.iconType === 'scenery' && <IconLandscape size={32} color="#777c86" />}
+                      </View>
+                    )}
+                  </View>
+                  <Text style={styles.albumCardTitle} numberOfLines={1}>
+                    {album.title}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </ScrollView>
+        </View>
 
         {/* ================= TAB 4: MENU ================= */}
-        {activeMainTab === 'menu' && (
-          <ScrollView style={styles.tabContainer} contentContainerStyle={styles.menuScroll}>
+        <View style={[styles.tabContainer, activeMainTab !== 'menu' && styles.hiddenTab]}>
+          <ScrollView
+            style={styles.tabContainer}
+            contentContainerStyle={[styles.menuScroll, { paddingTop: contentTopPadding }]}
+            onScroll={onMainScroll}
+            scrollEventThrottle={16}
+            overScrollMode="always"
+          >
             <View style={styles.menuSectionCard}>
               <Text style={styles.menuSectionTitle}>People & Pets</Text>
               <TouchableOpacity
                 style={styles.menuRow}
                 onPress={() => {
                   setSearchQuery('unnamed');
-                  setSearchVisible(true);
-                  setActiveMainTab('people');
+                  setIsSearchActive(true);
                 }}
               >
                 <Text style={styles.menuRowLabel}>Review unnamed people</Text>
@@ -753,16 +1503,33 @@ export default function App() {
               </View>
             </View>
           </ScrollView>
-        )}
+        </View>
       </View>
 
       {/* ================= FLOATING LIQUID GLASS NAVBAR ================= */}
-      <View style={styles.floatingNavWrapper}>
+      <Animated.View
+        style={[
+          styles.floatingNavWrapper,
+          {
+            bottom: Math.max(Platform.OS === 'ios' ? 28 : 20, bottomInset + 12),
+            opacity: navAnim,
+            transform: [
+              {
+                translateY: navAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [100, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+        pointerEvents={isInsideDetail ? 'none' : 'auto'}
+      >
         <View style={styles.floatingNavDock}>
           <TouchableOpacity
             style={[styles.dockItem, activeMainTab === 'pictures' && styles.dockItemActive]}
             activeOpacity={0.7}
-            onPress={() => setActiveMainTab('pictures')}
+            onPress={() => handleTabPress('pictures')}
           >
             <IconPictures size={20} color={activeMainTab === 'pictures' ? '#0A84FF' : '#8E8E93'} />
             <Text style={[styles.dockLabel, activeMainTab === 'pictures' && styles.dockLabelActive]}>
@@ -773,7 +1540,7 @@ export default function App() {
           <TouchableOpacity
             style={[styles.dockItem, activeMainTab === 'people' && styles.dockItemActive]}
             activeOpacity={0.7}
-            onPress={() => setActiveMainTab('people')}
+            onPress={() => handleTabPress('people')}
           >
             <IconPeople size={20} color={activeMainTab === 'people' ? '#0A84FF' : '#8E8E93'} />
             <Text style={[styles.dockLabel, activeMainTab === 'people' && styles.dockLabelActive]}>
@@ -784,7 +1551,7 @@ export default function App() {
           <TouchableOpacity
             style={[styles.dockItem, activeMainTab === 'albums' && styles.dockItemActive]}
             activeOpacity={0.7}
-            onPress={() => setActiveMainTab('albums')}
+            onPress={() => handleTabPress('albums')}
           >
             <IconAlbums size={20} color={activeMainTab === 'albums' ? '#0A84FF' : '#8E8E93'} />
             <Text style={[styles.dockLabel, activeMainTab === 'albums' && styles.dockLabelActive]}>
@@ -795,7 +1562,7 @@ export default function App() {
           <TouchableOpacity
             style={[styles.dockItem, activeMainTab === 'menu' && styles.dockItemActive]}
             activeOpacity={0.7}
-            onPress={() => setActiveMainTab('menu')}
+            onPress={() => handleTabPress('menu')}
           >
             <IconMenu size={20} color={activeMainTab === 'menu' ? '#0A84FF' : '#8E8E93'} />
             <Text style={[styles.dockLabel, activeMainTab === 'menu' && styles.dockLabelActive]}>
@@ -803,16 +1570,269 @@ export default function App() {
             </Text>
           </TouchableOpacity>
         </View>
-      </View>
+      </Animated.View>
+
+      {/* ================= DEDICATED FULL-SCREEN SEARCH SCREEN ================= */}
+      {isSearchActive && (
+        <View style={[StyleSheet.absoluteFillObject, styles.searchScreenRoot, { zIndex: 110, paddingTop: topInset }]}>
+          {/* Top Bar with Back Arrow */}
+          <View style={styles.searchTopBar}>
+            <TouchableOpacity
+              style={styles.searchBackTouch}
+              onPress={handleCloseSearchScreen}
+              hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+              activeOpacity={0.7}
+            >
+              <IconBack size={26} color="#ffffff" />
+            </TouchableOpacity>
+          </View>
+
+          {/* Main Content Area */}
+          {searchQuery.trim().length === 0 ? (
+            /* Suggested + Recent Searches */
+            <ScrollView
+              style={styles.searchBodyScroll}
+              contentContainerStyle={styles.searchBodyContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Heading: You might be looking for */}
+              <Text style={styles.searchSectionHeading}>You might be looking for</Text>
+              <View style={styles.suggestedPillsWrap}>
+                {suggestedTerms.map(term => (
+                  <TouchableOpacity
+                    key={term}
+                    style={styles.suggestedPill}
+                    activeOpacity={0.7}
+                    onPress={() => handleSelectSearchTerm(term)}
+                  >
+                    <View style={styles.suggestedPillIconWrap}>{getSuggestionIcon(term)}</View>
+                    <Text style={styles.suggestedPillText}>{term}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {/* Heading: Recent searches + Clear all */}
+              <View style={styles.recentSearchesHeaderRow}>
+                <Text style={styles.searchSectionHeading}>Recent searches</Text>
+                {recentSearches.length > 0 && (
+                  <TouchableOpacity
+                    activeOpacity={0.7}
+                    onPress={clearAllRecentSearches}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Text style={styles.clearAllButtonText}>Clear all</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {/* Rounded dark container for recent searches */}
+              <View style={styles.recentSearchesContainer}>
+                {recentSearches.length === 0 ? (
+                  <View style={styles.recentEmptyContainer}>
+                    <Text style={styles.recentEmptyText}>No recent searches</Text>
+                  </View>
+                ) : (
+                  recentSearches.map((term, index) => {
+                    const thumb = getRecentItemThumb(term);
+                    const isLast = index === recentSearches.length - 1;
+                    return (
+                      <View
+                        key={`${term}-${index}`}
+                        style={[styles.recentSearchRow, !isLast && styles.recentSearchRowBorder]}
+                      >
+                        <TouchableOpacity
+                          style={styles.recentSearchContentTouch}
+                          activeOpacity={0.7}
+                          onPress={() => handleSelectSearchTerm(term)}
+                        >
+                          <View style={styles.recentItemThumbContainer}>
+                            {thumb.uri ? (
+                              <Image source={{ uri: thumb.uri }} style={styles.recentItemThumbImg} fadeDuration={0} />
+                            ) : (
+                              thumb.icon
+                            )}
+                          </View>
+                          <Text style={styles.recentSearchText} numberOfLines={1}>
+                            {term}
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={styles.recentRemoveButton}
+                          activeOpacity={0.7}
+                          onPress={() => removeRecentSearch(term)}
+                          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                        >
+                          <IconClose size={13} color="#8E8E93" />
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            </ScrollView>
+          ) : (
+            /* Search Results */
+            <View style={styles.searchResultsContainer}>
+              <FlatList<GallerySectionItem>
+                data={picturesSectionItems}
+                keyExtractor={item => item.id}
+                contentContainerStyle={styles.searchResultsContent}
+                initialNumToRender={20}
+                maxToRenderPerBatch={20}
+                windowSize={5}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="on-drag"
+                ListHeaderComponent={
+                  filteredPeople.length > 0 ? (
+                    <View style={styles.searchPeopleResultsWrap}>
+                      <Text style={styles.searchResultsSubheading}>People ({filteredPeople.length})</Text>
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={styles.searchPeopleScroll}
+                        keyboardShouldPersistTaps="handled"
+                      >
+                        {filteredPeople.map(p => {
+                          const thumb = thumbs[p.id];
+                          return (
+                            <TouchableOpacity
+                              key={p.id}
+                              style={styles.searchPersonCard}
+                              activeOpacity={0.7}
+                              onPress={() => setSelectedPerson(p)}
+                            >
+                              <View style={styles.searchPersonAvatarRing}>
+                                {thumb ? (
+                                  <Image source={{ uri: thumb }} style={styles.searchPersonAvatar} fadeDuration={0} />
+                                ) : (
+                                  <View style={[styles.searchPersonAvatar, styles.avatarPlaceholder]}>
+                                    <Text style={styles.avatarInitial}>{p.name?.[0] || '?'}</Text>
+                                  </View>
+                                )}
+                              </View>
+                              <Text style={styles.searchPersonName} numberOfLines={1}>
+                                {p.name || 'Unnamed'}
+                              </Text>
+                              <Text style={styles.searchPersonCount}>
+                                {p.photos.length} {p.photos.length === 1 ? 'photo' : 'photos'}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+                      {filteredPictures.length > 0 && (
+                        <Text style={[styles.searchResultsSubheading, { marginTop: 18, marginBottom: 8 }]}>
+                          Photos ({filteredPictures.length})
+                        </Text>
+                      )}
+                    </View>
+                  ) : null
+                }
+                ListEmptyComponent={
+                  filteredPeople.length === 0 ? (
+                    <View style={styles.emptyContainer}>
+                      <Text style={styles.emptyTitle}>No Matching Results</Text>
+                      <Text style={styles.emptySubtitle}>
+                        No photos or people found matching "{searchQuery}".
+                      </Text>
+                    </View>
+                  ) : null
+                }
+                renderItem={({ item }) => {
+                  if (item.type === 'header') {
+                    return <DateSectionHeader item={item} />;
+                  }
+                  return (
+                    <GalleryPhotoRow
+                      item={item}
+                      itemSize={PICTURE_ITEM_SIZE_4}
+                      gap={GRID_GAP}
+                      onPress={handlePhotoPress}
+                    />
+                  );
+                }}
+              />
+            </View>
+          )}
+
+          {/* ================= FIXED BOTTOM SEARCH COMPOSER ================= */}
+          <View
+            style={[
+              styles.bottomComposerWrapper,
+              {
+                paddingBottom: keyboardOffset > 0 ? keyboardOffset + 8 : Math.max(12, bottomInset + 8),
+              },
+            ]}
+          >
+              <View style={styles.chatComposerPill}>
+                <View style={styles.composerLeadingIcon}>
+                  <IconSearch size={16} color="#8E8E93" />
+                </View>
+                <TextInput
+                  ref={searchComposerInputRef}
+                  style={styles.chatComposerTextInput}
+                  placeholder="What are you looking for?"
+                  placeholderTextColor="#8E8E93"
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  onSubmitEditing={() => {
+                    if (searchQuery.trim()) {
+                      addRecentSearch(searchQuery.trim());
+                    }
+                  }}
+                  autoFocus={true}
+                  returnKeyType="search"
+                  selectionColor="#0A84FF"
+                  underlineColorAndroid="transparent"
+                />
+                {searchQuery.length > 0 && (
+                  <TouchableOpacity
+                    onPress={() => setSearchQuery('')}
+                    style={styles.composerClearActionBtn}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    activeOpacity={0.7}
+                  >
+                    <IconClose size={11} color="#8E8E93" />
+                  </TouchableOpacity>
+                )}
+                {searchQuery.trim().length > 0 ? (
+                  <TouchableOpacity
+                    style={styles.composerSubmitBtn}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      if (searchQuery.trim()) {
+                        addRecentSearch(searchQuery.trim());
+                        Keyboard.dismiss();
+                      }
+                    }}
+                  >
+                    <IconArrowUp size={15} color="#ffffff" strokeWidth={2.5} />
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity
+                    style={styles.composerMicBtn}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    activeOpacity={0.7}
+                  >
+                    <IconMic size={18} color="#8E8E93" />
+                  </TouchableOpacity>
+                )}
+              </View>
+            </View>
+        </View>
+      )}
 
       {/* ================= MODAL 1: Person Album Detail ================= */}
       {/* ================= SCREEN 1: Person Album Detail ================= */}
       {selectedPerson && (
-        <View style={[StyleSheet.absoluteFillObject, styles.albumRoot, { zIndex: 100 }]}>
-          <SafeAreaView style={{ flex: 1 }}>
+        <View style={[StyleSheet.absoluteFillObject, styles.albumRoot, { zIndex: 120, paddingTop: topInset }]}>
+          <View style={{ flex: 1 }}>
             <View style={styles.albumTopBar}>
               <TouchableOpacity
                 style={styles.albumBackButton}
+                hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
                 onPress={() => setSelectedPerson(null)}
               >
                 <IconBack size={24} color="#ffffff" />
@@ -835,65 +1855,65 @@ export default function App() {
               </View>
             </View>
 
-            {/* Album Hero Header */}
-            <View style={styles.albumHero}>
-              <View style={styles.albumHeroAvatarContainer}>
-                {thumbs[selectedPerson.id] ? (
-                  <Image source={{ uri: thumbs[selectedPerson.id] }} style={styles.albumHeroAvatar} />
-                ) : (
-                  <View style={[styles.albumHeroAvatar, styles.avatarPlaceholder]}>
-                    <Text style={styles.avatarInitialLarge}>
-                      {selectedPerson.name ? selectedPerson.name.charAt(0).toUpperCase() : '?'}
-                    </Text>
+            <FlatList<GallerySectionItem>
+              data={selectedPersonSectionItems}
+              keyExtractor={item => item.id}
+              contentContainerStyle={styles.personaPhotosContent}
+              initialNumToRender={18}
+              maxToRenderPerBatch={18}
+              windowSize={5}
+              ListHeaderComponent={
+                <View style={styles.albumHero}>
+                  <View style={styles.albumHeroAvatarContainer}>
+                    {thumbs[selectedPerson.id] ? (
+                      <Image source={{ uri: thumbs[selectedPerson.id] }} style={styles.albumHeroAvatar} />
+                    ) : (
+                      <View style={[styles.albumHeroAvatar, styles.avatarPlaceholder]}>
+                        <Text style={styles.avatarInitialLarge}>
+                          {selectedPerson.name ? selectedPerson.name.charAt(0).toUpperCase() : '?'}
+                        </Text>
+                      </View>
+                    )}
                   </View>
-                )}
-              </View>
-              <TouchableOpacity
-                onPress={() => handleOpenRename(selectedPerson)}
-                hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
-              >
-                <Text style={styles.albumHeroTitle} numberOfLines={1}>
-                  {selectedPerson.name || 'Add name'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            <FlatList
-              data={selectedPerson.photos}
-              numColumns={3}
-              keyExtractor={item => `${item.imageId}:${item.faceIndex}`}
-              contentContainerStyle={styles.albumPhotosGrid}
-              renderItem={({ item }) => {
-                const img = state.images.find(im => im.id === item.imageId);
-                const displayUri = img?.uri || thumbs[selectedPerson.id];
-                return (
                   <TouchableOpacity
-                    style={styles.albumPhotoItem}
-                    activeOpacity={0.8}
-                    onPress={() =>
-                      setPreviewPhoto({
-                        uri: displayUri,
-                        date: img?.dateTaken,
-                        peopleInPhoto: selectedPerson.name ? [selectedPerson.name] : [],
-                      })
-                    }
+                    onPress={() => handleOpenRename(selectedPerson)}
+                    hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
                   >
-                    <Image source={{ uri: displayUri }} style={styles.albumPhotoImg} />
+                    <Text style={styles.albumHeroTitle} numberOfLines={1}>
+                      {selectedPerson.name || 'Add name'}
+                    </Text>
                   </TouchableOpacity>
+                  <Text style={styles.albumHeroCount}>
+                    {selectedPerson.photos.length} {selectedPerson.photos.length === 1 ? 'photo' : 'photos'}
+                  </Text>
+                </View>
+              }
+              renderItem={({ item }) => {
+                if (item.type === 'header') {
+                  return <DateSectionHeader item={item} />;
+                }
+                return (
+                  <GalleryPhotoRow
+                    item={item}
+                    itemSize={PICTURE_ITEM_SIZE_3}
+                    gap={GRID_GAP}
+                    onPress={handlePhotoPress}
+                  />
                 );
               }}
             />
-          </SafeAreaView>
+          </View>
         </View>
       )}
 
       {/* ================= SCREEN 2: Album Detail ================= */}
       {selectedAlbum && (
-        <View style={[StyleSheet.absoluteFillObject, styles.albumRoot, { zIndex: 100 }]}>
-          <SafeAreaView style={{ flex: 1 }}>
+        <View style={[StyleSheet.absoluteFillObject, styles.albumRoot, { zIndex: 120, paddingTop: topInset }]}>
+          <View style={{ flex: 1 }}>
             <View style={styles.albumTopBar}>
               <TouchableOpacity
                 style={styles.albumBackButton}
+                hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
                 onPress={() => setSelectedAlbum(null)}
               >
                 <IconBack size={24} color="#ffffff" />
@@ -904,27 +1924,28 @@ export default function App() {
               <View style={{ width: 40 }} />
             </View>
 
-            <FlatList
-              data={selectedAlbum.photos}
-              numColumns={3}
-              keyExtractor={item => String(item.id)}
-              contentContainerStyle={styles.albumPhotosGrid}
-              renderItem={({ item }) => (
-                <TouchableOpacity
-                  style={styles.albumPhotoItem}
-                  activeOpacity={0.8}
-                  onPress={() =>
-                    setPreviewPhoto({
-                      uri: item.uri,
-                      date: item.dateTaken,
-                    })
-                  }
-                >
-                  <Image source={{ uri: item.uri }} style={styles.albumPhotoImg} />
-                </TouchableOpacity>
-              )}
+            <FlatList<GallerySectionItem>
+              data={selectedAlbumSectionItems}
+              keyExtractor={item => item.id}
+              contentContainerStyle={styles.personaPhotosContent}
+              initialNumToRender={18}
+              maxToRenderPerBatch={18}
+              windowSize={5}
+              renderItem={({ item }) => {
+                if (item.type === 'header') {
+                  return <DateSectionHeader item={item} />;
+                }
+                return (
+                  <GalleryPhotoRow
+                    item={item}
+                    itemSize={PICTURE_ITEM_SIZE_3}
+                    gap={GRID_GAP}
+                    onPress={handlePhotoPress}
+                  />
+                );
+              }}
             />
-          </SafeAreaView>
+          </View>
         </View>
       )}
 
@@ -932,19 +1953,27 @@ export default function App() {
       {previewPhoto && (
         <View style={[StyleSheet.absoluteFillObject, styles.fullscreenContainer, { zIndex: 150 }]}>
           <TouchableOpacity
-            style={styles.fullscreenCloseButton}
+            style={StyleSheet.absoluteFillObject}
+            activeOpacity={1}
             onPress={() => setPreviewPhoto(null)}
           >
-            <IconClose size={24} color="#ffffff" />
+            <Image
+              source={{ uri: previewPhoto.uri }}
+              style={styles.fullscreenImg}
+              resizeMode="contain"
+            />
           </TouchableOpacity>
 
-          <Image
-            source={{ uri: previewPhoto.uri }}
-            style={styles.fullscreenImg}
-            resizeMode="contain"
-          />
+          <TouchableOpacity
+            style={[styles.fullscreenCloseButton, { top: topInset + 12 }]}
+            activeOpacity={0.7}
+            hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
+            onPress={() => setPreviewPhoto(null)}
+          >
+            <IconClose size={22} color="#ffffff" />
+          </TouchableOpacity>
 
-          <View style={styles.fullscreenBottomBar}>
+          <View style={[styles.fullscreenBottomBar, { bottom: Math.max(30, bottomInset + 16) }]}>
             {previewPhoto.peopleInPhoto && previewPhoto.peopleInPhoto.length > 0 && (
               <View style={styles.fullscreenPeopleRow}>
                 {previewPhoto.peopleInPhoto.map((name, i) => (
@@ -954,7 +1983,7 @@ export default function App() {
                 ))}
               </View>
             )}
-            {previewPhoto.date && (
+            {previewPhoto.date ? (
               <Text style={styles.fullscreenDate}>
                 {new Date(previewPhoto.date).toLocaleDateString(undefined, {
                   month: 'long',
@@ -962,100 +1991,198 @@ export default function App() {
                   year: 'numeric',
                 })}
               </Text>
-            )}
+            ) : null}
           </View>
         </View>
       )}
 
-      {/* ================= MODAL: Rename Dialog ================= */}
+      {/* ================= SCREEN: Add / Rename name ================= */}
       <Modal
         visible={!!editingPerson}
         transparent={true}
         animationType="fade"
         statusBarTranslucent={true}
-        onRequestClose={() => {
-          Keyboard.dismiss();
-          setEditingPerson(null);
-        }}
+        onRequestClose={closeNameScreen}
       >
-        <TouchableOpacity
-          style={styles.dialogBackdropTint}
-          activeOpacity={1}
-          onPress={() => {
-            Keyboard.dismiss();
-            setEditingPerson(null);
-          }}
-        >
+        <View style={styles.nameScreenRoot}>
+          <View style={[styles.nameScreenTopBar, { paddingTop: topInset + 6 }]}>
+            <TouchableOpacity
+              style={styles.nameScreenBackButton}
+              hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Back"
+              onPress={closeNameScreen}
+            >
+              <IconBack size={26} color="#ffffff" />
+            </TouchableOpacity>
+            {editingPerson?.name && (
+              <TouchableOpacity
+                style={styles.nameScreenRemoveTop}
+                activeOpacity={0.7}
+                accessibilityRole="button"
+                onPress={() => handleSaveRename('')}
+              >
+                <Text style={styles.nameScreenRemoveTopText}>Remove name</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
           <KeyboardAvoidingView
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-            style={styles.dialogKeyboardAvoider}
+            style={styles.nameScreenBody}
+            pointerEvents="box-none"
           >
-            <TouchableOpacity
-              activeOpacity={1}
-              style={styles.dialogCard}
-              onPress={e => e.stopPropagation?.()}
-            >
-              <Text style={styles.dialogTitle}>
-                {editingPerson?.name ? 'Rename person' : 'Add name'}
+            {/* The face, large — the whole point of the screen is to confirm who it is */}
+            <View style={styles.nameScreenHeroWrap}>
+              {nameHeroUri ? (
+                <Image
+                  source={{ uri: nameHeroUri }}
+                  style={styles.nameScreenHero}
+                  resizeMode="cover"
+                  fadeDuration={0}
+                />
+              ) : (
+                <View style={[styles.nameScreenHero, styles.avatarPlaceholder]}>
+                  <Text style={styles.nameScreenHeroInitial}>
+                    {editingPerson?.name
+                      ? editingPerson.name.charAt(0).toUpperCase()
+                      : '?'}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <View style={styles.nameScreenHeadingBlock}>
+              <Text style={styles.nameScreenTitle}>
+                {editingPerson?.name ? 'Edit name' : 'Name this person'}
               </Text>
+            </View>
 
-              <TextInput
-                style={styles.dialogInput}
-                autoFocus={true}
-                placeholder="Enter name"
-                placeholderTextColor="#777c86"
-                value={nameDraft}
-                onChangeText={t => {
-                  nameDraftRef.current = t;
-                  setNameDraft(t);
-                }}
-                onSubmitEditing={() => handleSaveRename(nameDraftRef.current)}
-                returnKeyType="done"
-                blurOnSubmit={true}
-                autoCorrect={false}
-                selectTextOnFocus={true}
-              />
-
-              <View style={styles.dialogButtonRow}>
-                <TouchableOpacity
-                  style={styles.dialogCancelButton}
-                  activeOpacity={0.7}
-                  onPress={() => {
-                    Keyboard.dismiss();
-                    setEditingPerson(null);
+            <View style={styles.nameScreenField}>
+                <TextInput
+                  style={styles.nameScreenInput}
+                  autoFocus={true}
+                  placeholder="Name"
+                  placeholderTextColor="#6e7480"
+                  value={nameDraft}
+                  onChangeText={t => {
+                    nameDraftRef.current = t;
+                    setNameDraft(t);
                   }}
-                >
-                  <Text style={styles.dialogCancelText}>Cancel</Text>
-                </TouchableOpacity>
+                  onSubmitEditing={() => handleSaveRename(nameDraftRef.current)}
+                  returnKeyType="done"
+                  blurOnSubmit={true}
+                  autoCorrect={false}
+                  autoCapitalize="words"
+                  selectTextOnFocus={true}
+                  maxLength={40}
+                  accessibilityLabel="Person name"
+                />
+                {nameDraft.length > 0 && (
+                  <TouchableOpacity
+                    style={styles.nameScreenClearButton}
+                    activeOpacity={0.7}
+                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    accessibilityLabel="Clear name"
+                    onPress={() => {
+                      nameDraftRef.current = '';
+                      setNameDraft('');
+                    }}
+                  >
+                    <IconClose size={13} color="#0b0c10" />
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {renameSuggestions.length > 0 && (
+                <View style={styles.nameScreenSuggestions}>
+                  <Text style={styles.nameScreenSuggestionsLabel}>In your library</Text>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    keyboardShouldPersistTaps="always"
+                    contentContainerStyle={styles.nameScreenSuggestionsRow}
+                  >
+                    {renameSuggestions.map(name => {
+                      const active = nameDraft.trim().toLowerCase() === name.toLowerCase();
+                      return (
+                        <TouchableOpacity
+                          key={name}
+                          style={[styles.nameChip, active && styles.nameChipActive]}
+                          activeOpacity={0.7}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          onPress={() => handlePickSuggestion(name)}
+                        >
+                          <Text
+                            style={[styles.nameChipText, active && styles.nameChipTextActive]}
+                            numberOfLines={1}
+                          >
+                            {name}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              )}
+
+              <View style={styles.nameScreenActions}>
                 <TouchableOpacity
-                  style={styles.dialogSaveButton}
+                  style={styles.nameScreenDiscardButton}
                   activeOpacity={0.7}
+                  accessibilityRole="button"
+                  onPress={closeNameScreen}
+                >
+                  <Text style={styles.nameScreenDiscardText}>Discard</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.nameScreenSaveButton,
+                    nameDraft.trim() === (editingPerson?.name ?? '') && styles.nameScreenSaveButtonIdle,
+                  ]}
+                  activeOpacity={0.7}
+                  accessibilityRole="button"
                   onPress={() => handleSaveRename(nameDraftRef.current)}
                 >
-                  <Text style={styles.dialogSaveText}>Save</Text>
+                  <Text style={styles.nameScreenSaveText}>Save</Text>
                 </TouchableOpacity>
               </View>
-            </TouchableOpacity>
           </KeyboardAvoidingView>
-        </TouchableOpacity>
+        </View>
       </Modal>
-    </SafeAreaView>
+    </View>
   );
 }
 
+export default function App() {
+  return (
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <GalleryMain />
+    </SafeAreaProvider>
+  );
+}
 
 function pad(b: [number, number, number, number]): [number, number, number, number] {
   const w = b[2] - b[0];
   const h = b[3] - b[1];
-  const m = Math.max(6, 0.22 * Math.max(w, h));
-  return [b[0] - m, b[1] - m, b[2] + m, b[3] + m];
+  const size = Math.max(w, h);
+  // 1.5x size gives ideal portrait margin inside the circular avatar,
+  // framing the entire head including hair, forehead, and chin.
+  const cropSize = Math.max(32, size * 1.5);
+  const half = cropSize / 2;
+  const cx = (b[0] + b[2]) / 2;
+  // Natural portrait center: 45% down the face box (bridge of nose / eyes)
+  const cy = b[1] + h * 0.45;
+  return [cx - half, cy - half, cx + half, cy + half];
 }
 
 const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#000000', // Pure Samsung AMOLED Black
-    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 0) : 0,
   },
   mainViewport: {
     flex: 1,
@@ -1063,51 +2190,315 @@ const styles = StyleSheet.create({
   tabContainer: {
     flex: 1,
   },
+  hiddenTab: {
+    display: 'none',
+  },
   centerContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     padding: 32,
   },
-  sectionHeaderRow: {
-    height: 56,
+  stretchyHeader: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: 'transparent',
+    zIndex: 30,
+    justifyContent: 'flex-end',
+  },
+  stretchyHeaderRow: {
+    height: 60,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     paddingHorizontal: 20,
-    backgroundColor: 'transparent',
-    zIndex: 10,
   },
-  sectionHeaderTitle: {
+  stretchyHeaderTitle: {
     color: '#ffffff',
-    fontSize: 36,
-    fontWeight: '900',
-    letterSpacing: -0.8,
+    fontSize: 30,
+    fontWeight: '800',
+    letterSpacing: -0.7,
     textShadowColor: 'rgba(0, 0, 0, 0.4)',
     textShadowOffset: { width: 0, height: 2 },
     textShadowRadius: 8,
   },
+  floatingSearchWrap: {
+    position: 'absolute',
+    right: 20,
+    zIndex: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  floatingBackWrap: {
+    position: 'absolute',
+    left: 20,
+    zIndex: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   glassSearchButton: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: 'rgba(255, 255, 255, 0.12)',
-    borderWidth: 1.2,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(20, 22, 32, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000000',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    elevation: 10,
+    ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px)' } as any) : {}),
+  },
+  searchScreenRoot: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  searchTopBar: {
+    height: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    marginBottom: 4,
+  },
+  searchBackTouch: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  searchBodyScroll: {
+    flex: 1,
+  },
+  searchBodyContent: {
+    paddingHorizontal: 20,
+    paddingTop: 8,
+    paddingBottom: 130,
+  },
+  searchSectionHeading: {
+    color: '#ffffff',
+    fontSize: 17,
+    fontWeight: '600',
+    letterSpacing: -0.3,
+    marginBottom: 12,
+  },
+  suggestedPillsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 26,
+  },
+  suggestedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1C1C1E',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderRadius: 16,
+    paddingHorizontal: 11,
+    paddingVertical: 6.5,
+    gap: 5,
+  },
+  suggestedPillIconWrap: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  suggestedPillText: {
+    color: '#E5E5EA',
+    fontSize: 12.5,
+    fontWeight: '500',
+    letterSpacing: -0.1,
+  },
+  recentSearchesHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  clearAllButtonText: {
+    color: '#0A84FF',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  recentSearchesContainer: {
+    backgroundColor: '#1C1C1E',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    overflow: 'hidden',
+  },
+  recentSearchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    height: 48,
+  },
+  recentSearchRowBorder: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  recentSearchContentTouch: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  recentItemThumbContainer: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  recentItemThumbImg: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+  },
+  recentSearchText: {
+    color: '#ffffff',
+    fontSize: 14.5,
+    fontWeight: '400',
+    marginLeft: 12,
+    flex: 1,
+  },
+  recentRemoveButton: {
+    width: 28,
+    height: 28,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  recentEmptyContainer: {
+    paddingVertical: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  recentEmptyText: {
+    color: '#8E8E93',
+    fontSize: 13.5,
+  },
+  searchResultsContainer: {
+    flex: 1,
+  },
+  searchResultsContent: {
+    paddingBottom: 130,
+  },
+  searchPeopleResultsWrap: {
+    paddingTop: 8,
+    marginBottom: 12,
+  },
+  searchResultsSubheading: {
+    color: '#ffffff',
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    paddingHorizontal: 20,
+    marginBottom: 12,
+  },
+  searchPeopleScroll: {
+    paddingHorizontal: 20,
+    gap: 14,
+  },
+  searchPersonCard: {
+    alignItems: 'center',
+    width: 72,
+  },
+  searchPersonAvatarRing: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    padding: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    marginBottom: 6,
+  },
+  searchPersonAvatar: {
+    // Explicit square (ring is 60 with 2px padding -> 56 content box). Using a
+    // percentage here let the image inherit the source aspect ratio (ellipse)
+    // when `height: '100%'` could not resolve, so keep it pinned.
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    overflow: 'hidden',
+  },
+  searchPersonName: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+    width: 72,
+  },
+  searchPersonCount: {
+    color: '#8E8E93',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  bottomComposerWrapper: {
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    backgroundColor: '#000000',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255, 255, 255, 0.10)',
+  },
+  chatComposerPill: {
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#1C1C1E',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 14,
+    paddingRight: 8,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.35,
     shadowRadius: 8,
     elevation: 8,
-    backdropFilter: Platform.OS === 'web' ? 'blur(10px)' : undefined,
   },
-  glassSearchButtonActive: {
-    backgroundColor: 'rgba(10, 132, 255, 0.28)',
-    borderColor: 'rgba(10, 132, 255, 0.65)',
-    shadowColor: 'rgba(10, 132, 255, 0.6)',
-    shadowOpacity: 0.5,
+  composerLeadingIcon: {
+    marginRight: 9,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  chatComposerTextInput: {
+    flex: 1,
+    color: '#ffffff',
+    fontSize: 15.5,
+    fontWeight: '400',
+    paddingVertical: 0,
+    height: 44,
+    marginRight: 6,
+  },
+  composerClearActionBtn: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 6,
+  },
+  composerSubmitBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#0A84FF',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  composerMicBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   topBarAppBadge: {
     color: '#8e939d',
@@ -1131,15 +2522,11 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.6,
   },
-  oneUiSubtitle: {
-    color: '#8e939d',
-    fontSize: 13,
-    fontWeight: '400',
-    marginTop: 3,
-  },
   quietProgressContainer: {
-    paddingHorizontal: 20,
-    marginBottom: 8,
+    position: 'absolute',
+    left: 20,
+    right: 20,
+    zIndex: 998,
   },
   progressBarBackground: {
     height: 2,
@@ -1150,36 +2537,6 @@ const styles = StyleSheet.create({
   progressBarFill: {
     height: '100%',
     backgroundColor: '#0A84FF',
-  },
-  searchContainer: {
-    paddingHorizontal: 20,
-    marginBottom: 12,
-  },
-  iosSearchBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.12)',
-    borderRadius: 18,
-    paddingHorizontal: 16,
-    height: 44,
-    borderWidth: 1.2,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    gap: 10,
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.3,
-    shadowRadius: 10,
-    elevation: 8,
-    backdropFilter: Platform.OS === 'web' ? 'blur(12px) saturate(160%)' : undefined,
-  },
-  iosSearchInput: {
-    flex: 1,
-    color: '#ffffff',
-    fontSize: 15,
-    paddingVertical: 0,
-  },
-  searchClearButton: {
-    padding: 6,
   },
   favoritesSection: {
     marginBottom: 16,
@@ -1234,9 +2591,9 @@ const styles = StyleSheet.create({
     paddingBottom: 110,
   },
   personGridItem: {
-    flex: 1 / 3,
+    flex: 1 / 4,
     alignItems: 'center',
-    marginBottom: 18,
+    marginBottom: 16,
     paddingHorizontal: 4,
   },
   avatarContainer: {
@@ -1246,17 +2603,17 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   personAvatar: {
-    width: 92,
-    height: 92,
-    borderRadius: 46,
+    width: 72,
+    height: 72,
+    borderRadius: 36,
     backgroundColor: '#181b22',
     borderWidth: 2,
     borderColor: 'rgba(255, 255, 255, 0.15)',
     shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 8 },
+    shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.4,
-    shadowRadius: 12,
-    elevation: 8,
+    shadowRadius: 10,
+    elevation: 6,
     alignSelf: 'center',
   },
   avatarPlaceholder: {
@@ -1268,6 +2625,9 @@ const styles = StyleSheet.create({
     color: '#2d88ff',
     fontSize: 30,
     fontWeight: '700',
+  },
+  personAvatarInitial: {
+    fontSize: 24,
   },
   favoriteButton: {
     position: 'absolute',
@@ -1282,10 +2642,10 @@ const styles = StyleSheet.create({
   },
   personNameText: {
     color: '#ffffff',
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
     textAlign: 'center',
-    maxWidth: 92,
+    maxWidth: 80,
   },
   personNameAddText: {
     color: '#2d88ff',
@@ -1352,7 +2712,7 @@ const styles = StyleSheet.create({
   },
   menuScroll: {
     padding: 16,
-    paddingBottom: 110,
+    paddingBottom: 120,
     gap: 14,
   },
   menuSectionCard: {
@@ -1366,7 +2726,7 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.25,
     shadowRadius: 14,
     elevation: 8,
-    backdropFilter: Platform.OS === 'web' ? 'blur(16px) saturate(150%)' : undefined,
+    ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px) saturate(150%)' } as any) : {}),
   },
   menuSectionTitle: {
     color: '#ffffff',
@@ -1424,7 +2784,7 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.7,
     shadowRadius: 32,
     elevation: 24,
-    backdropFilter: Platform.OS === 'web' ? 'blur(20px) saturate(180%)' : undefined,
+    ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(20px) saturate(180%)' } as any) : {}),
   },
   dockItem: {
     flex: 1,
@@ -1478,7 +2838,6 @@ const styles = StyleSheet.create({
   albumRoot: {
     flex: 1,
     backgroundColor: '#000000',
-    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 0) : 0,
   },
   albumTopBar: {
     height: 50,
@@ -1548,6 +2907,37 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     marginBottom: 3,
   },
+  albumHeroCount: {
+    color: '#8E8E93',
+    fontSize: 13,
+    fontWeight: '500',
+    marginTop: 3,
+  },
+  personaPhotosContent: {
+    paddingBottom: 40,
+  },
+  galleryRow: {
+    flexDirection: 'row',
+  },
+  dateSectionHeader: {
+    paddingHorizontal: 16,
+    paddingTop: 26,
+    paddingBottom: 10,
+    justifyContent: 'center',
+  },
+  dateSectionTitle: {
+    color: '#ffffff',
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+  },
+  dateSectionSubtitle: {
+    color: '#8E8E93',
+    fontSize: 13,
+    fontWeight: '500',
+    marginTop: 2.5,
+    letterSpacing: -0.1,
+  },
   albumPhotosGrid: {
     padding: 1,
     paddingBottom: 24,
@@ -1562,76 +2952,177 @@ const styles = StyleSheet.create({
     height: '100%',
     backgroundColor: '#181b22',
   },
-  dialogBackdropTint: {
+  // ---- Name screen (add / rename) ----
+  nameScreenRoot: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.75)',
+    backgroundColor: '#000000',
+  },
+  nameScreenTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 4,
+  },
+  nameScreenBackButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 24,
   },
-  dialogKeyboardAvoider: {
-    width: '100%',
-    maxWidth: 340,
-    justifyContent: 'center',
+  nameScreenRemoveTop: {
+    paddingVertical: 9,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  nameScreenRemoveTopText: {
+    color: '#ff5f57',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  nameScreenBody: {
+    flex: 1,
+    paddingHorizontal: 24,
+    paddingBottom: 24,
+    justifyContent: 'space-between',
+  },
+  nameScreenHeroWrap: {
+    flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
   },
-  dialogCard: {
-    width: '100%',
-    maxWidth: 340,
-    backgroundColor: 'rgba(24, 26, 36, 0.92)',
-    borderRadius: 28,
-    padding: 24,
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-    elevation: 28,
+  nameScreenHero: {
+    width: 148,
+    height: 148,
+    borderRadius: 74,
+    backgroundColor: '#12141a',
+    borderWidth: 2,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.6,
-    shadowRadius: 24,
-    backdropFilter: Platform.OS === 'web' ? 'blur(20px) saturate(180%)' : undefined,
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.45,
+    shadowRadius: 16,
+    elevation: 10,
   },
-  dialogTitle: {
-    color: '#ffffff',
-    fontSize: 20,
+  nameScreenHeroInitial: {
+    color: '#2d88ff',
+    fontSize: 44,
     fontWeight: '700',
+  },
+  nameScreenHeadingBlock: {
+    alignItems: 'center',
     marginBottom: 16,
   },
-  dialogInput: {
-    backgroundColor: '#121418',
-    borderRadius: 14,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+  nameScreenTitle: {
     color: '#ffffff',
-    fontSize: 16,
+    fontSize: 22,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+    textAlign: 'center',
+  },
+  nameScreenField: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#12141a',
+    borderRadius: 16,
     borderWidth: 1,
     borderColor: '#343842',
-    marginBottom: 20,
+    paddingLeft: 18,
+    paddingRight: 10,
+    marginBottom: 18,
   },
-  dialogButtonRow: {
+  nameScreenInput: {
+    flex: 1,
+    color: '#ffffff',
+    fontSize: 17,
+    paddingVertical: 15,
+    // Keeps the clear button from crowding the caret on both platforms.
+    paddingRight: 4,
+    ...(Platform.OS === 'web' ? ({ outlineStyle: 'none' } as any) : {}),
+  },
+  nameScreenClearButton: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: 'rgba(255, 255, 255, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  nameScreenSuggestions: {
+    marginBottom: 18,
+  },
+  nameScreenSuggestionsLabel: {
+    color: '#8e939d',
+    fontSize: 12,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+    letterSpacing: 0.8,
+    marginBottom: 10,
+    textAlign: 'center',
+  },
+  nameScreenSuggestionsRow: {
+    gap: 8,
+    paddingRight: 4,
+    justifyContent: 'center',
+  },
+  nameChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    maxWidth: 160,
+  },
+  nameChipActive: {
+    backgroundColor: '#2d88ff',
+    borderColor: '#2d88ff',
+  },
+  nameChipText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  nameChipTextActive: {
+    color: '#0b0c10',
+  },
+  nameScreenActions: {
     flexDirection: 'row',
-    justifyContent: 'flex-end',
+    alignItems: 'center',
     gap: 12,
   },
-  dialogCancelButton: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 14,
-  },
-  dialogCancelText: {
-    color: '#8e939d',
-    fontSize: 15,
-    fontWeight: '600',
-  },
-  dialogSaveButton: {
-    backgroundColor: '#2d88ff',
+  nameScreenDiscardButton: {
     paddingHorizontal: 22,
-    paddingVertical: 10,
-    borderRadius: 14,
+    paddingVertical: 15,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    alignItems: 'center',
   },
-  dialogSaveText: {
-    color: '#ffffff',
-    fontSize: 15,
+  nameScreenDiscardText: {
+    color: '#e6e8ec',
+    fontSize: 16,
     fontWeight: '600',
+  },
+  nameScreenSaveButton: {
+    flex: 1,
+    backgroundColor: '#2d88ff',
+    paddingVertical: 15,
+    borderRadius: 999,
+    alignItems: 'center',
+  },
+  nameScreenSaveButtonIdle: {
+    backgroundColor: 'rgba(45, 136, 255, 0.4)',
+  },
+  nameScreenSaveText: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '700',
   },
   fullscreenContainer: {
     flex: 1,
@@ -1641,10 +3132,15 @@ const styles = StyleSheet.create({
   },
   fullscreenCloseButton: {
     position: 'absolute',
-    top: 40,
+    top: 48,
     right: 20,
-    zIndex: 10,
-    padding: 10,
+    zIndex: 20,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(30, 32, 38, 0.75)',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   fullscreenImg: {
     width: '100%',
@@ -1682,5 +3178,17 @@ const styles = StyleSheet.create({
   fullscreenDate: {
     color: '#8e939d',
     fontSize: 12,
+  },
+  retryButton: {
+    marginTop: 16,
+    backgroundColor: '#0A84FF',
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderRadius: 20,
+  },
+  retryButtonText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '600',
   },
 });

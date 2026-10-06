@@ -91,12 +91,18 @@ export function preprocess(rgba: Uint8Array, width: number, height: number, iw: 
   return { blob: canvas, scale, nw, nh };
 }
 
+const ANCHOR_CACHE = new Map<string, Float32Array>();
+
 /**
  * Anchor centres for one stride: a grid of cell centres scaled by the stride,
  * then each centre repeated NUM_ANCHORS times (interleaved), matching
  * insightface's `np.stack([centers] * num_anchors, axis=1).reshape(-1, 2)`.
  */
-function anchorCenters(height: number, width: number, stride: number) {
+function anchorCenters(height: number, width: number, stride: number): Float32Array {
+  const key = `${height}_${width}_${stride}`;
+  const cached = ANCHOR_CACHE.get(key);
+  if (cached) return cached;
+
   const n = height * width * NUM_ANCHORS;
   const out = new Float32Array(n * 2);
   let w = 0;
@@ -108,6 +114,7 @@ function anchorCenters(height: number, width: number, stride: number) {
       }
     }
   }
+  ANCHOR_CACHE.set(key, out);
   return out;
 }
 

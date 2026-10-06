@@ -11,9 +11,11 @@ const { Gallery } = NativeModules;
 export type GalleryImage = {
   id: number;
   uri: string;
+  thumbUri?: string;
   width: number;
   height: number;
   dateTaken: number;
+  location?: string;
 };
 
 export type DecodedImage = {
@@ -63,15 +65,6 @@ function fromBase64(b64: string): Uint8Array {
   return out;
 }
 
-export function toBase64(bytes: Uint8Array): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const n = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
-    out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] + (i + 1 < bytes.length ? chars[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? chars[n & 63] : '=');
-  }
-  return out;
-}
 
 export const GalleryNative = {
   requiredPermission: (): Promise<string> => required(Gallery, 'Gallery').requiredPermission(),
@@ -106,7 +99,7 @@ export const GalleryNative = {
       Math.round(box[3]),
       maxEdge,
     );
-    return `data:image/jpeg;base64,${r.jpeg}`;
+    return r.uri || (r.jpeg ? `data:image/jpeg;base64,${r.jpeg}` : '');
   },
 
   readText: (name: string): Promise<string | null> => required(Gallery, 'Gallery').readText(name),

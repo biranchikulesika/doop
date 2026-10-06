@@ -25,6 +25,7 @@ export type IndexedImage = {
   id: number;
   uri: string;
   dateTaken: number;
+  location?: string;
   faces: StoredFace[];
 };
 
@@ -38,12 +39,13 @@ export type Person = {
 export type Persisted = {
   images: IndexedImage[];
   labels: Record<string, string>;
+  clusters?: number[][];
 };
 
 let activeLabels: Record<string, string> = {};
 
 function emptyState(): Persisted {
-  return { images: [], labels: { ...activeLabels } };
+  return { images: [], labels: { ...activeLabels }, clusters: [] };
 }
 
 export async function loadState(): Promise<Persisted> {
@@ -54,10 +56,32 @@ export async function loadState(): Promise<Persisted> {
     }
     const parsed = JSON.parse(raw) as Persisted;
     const loadedLabels = parsed.labels ?? {};
-    activeLabels = { ...loadedLabels, ...activeLabels };
+    activeLabels = { ...loadedLabels };
+    const images = Array.isArray(parsed.images) ? parsed.images : [];
+
+    // Reconstruct face refs
+    const refs: FaceRef[] = [];
+    for (const img of images) {
+      for (const f of img.faces) {
+        refs.push({
+          imageId: img.id,
+          faceIndex: f.i,
+          bbox: f.bbox,
+          embedding: Float32Array.from(f.embedding),
+        });
+      }
+    }
+
+    if (Array.isArray(parsed.clusters) && parsed.clusters.length > 0) {
+      cachedImagesRef = images;
+      cachedFaceRefs = refs;
+      cachedClusters = parsed.clusters;
+    }
+
     return {
-      images: Array.isArray(parsed.images) ? parsed.images : [],
+      images,
       labels: { ...activeLabels },
+      clusters: cachedClusters.length > 0 ? cachedClusters : parsed.clusters,
     };
   } catch {
     // A corrupt index just means re-indexing, which is cheap enough.
@@ -66,11 +90,11 @@ export async function loadState(): Promise<Persisted> {
 }
 
 async function saveState(state: Persisted): Promise<void> {
-  const merged = {
+  const toSave: Persisted = {
     ...state,
-    labels: { ...state.labels, ...activeLabels },
+    clusters: cachedClusters.length > 0 ? cachedClusters : state.clusters,
   };
-  await GalleryNative.writeText(FILE, JSON.stringify(merged));
+  await GalleryNative.writeText(FILE, JSON.stringify(toSave));
 }
 
 /**
@@ -96,7 +120,7 @@ export function invalidateClusterCache() {
   cachedClusters = [];
 }
 
-export const GENTLE_DELAY_MS = 2500; // 2.5s gentle idle delay between photos: leaves phone cold & battery untouched
+export const GENTLE_DELAY_MS = 80; // 80ms gentle idle delay between photos: leaves UI 100% fluid & phone cold
 export const SAVE_INTERVAL = 2; // Save to flash disk every 2 photos: zero progress loss
 
 export type IndexProgressCallback = (done: number, total: number, current: GalleryImage) => void;
@@ -141,6 +165,7 @@ export async function indexNewImages(
         id: g.id,
         uri: g.uri,
         dateTaken: g.dateTaken,
+        location: g.location,
         faces: faces.map((f, i) => ({
           i,
           bbox: f.bbox.map(v => Math.round(v)) as [number, number, number, number],
@@ -158,18 +183,18 @@ export async function indexNewImages(
         unsavedCount = 0;
       }
 
-      // Smooth UI update: update people groups every 12 photos to prevent UI stutter
-      if (addedCount % 12 === 0) {
+      // Responsive UI update: update on 1st photo with faces, then every 3 photos
+      if (addedCount === 1 || addedCount % 3 === 0) {
         invalidateClusterCache();
         current = { images: images.slice(), labels: { ...activeLabels } };
         onUpdate?.(current);
       }
 
-      // Responsive gentle pause: 2500ms delay checked in 200ms increments for instant background pause
+      // Responsive gentle pause: delay checked in 20ms increments for instant background pause
       const startSleep = Date.now();
       while (Date.now() - startSleep < GENTLE_DELAY_MS) {
         if (shouldStop?.()) break;
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 20));
       }
     } catch (e) {
       // One unreadable photo must not abort the scan
@@ -177,7 +202,7 @@ export async function indexNewImages(
       const startSleep = Date.now();
       while (Date.now() - startSleep < GENTLE_DELAY_MS) {
         if (shouldStop?.()) break;
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 20));
       }
     }
   }
@@ -201,7 +226,7 @@ export function people(state: Persisted): Person[] {
     cachedImagesRef === images ||
     (cachedImagesRef !== null &&
       cachedImagesRef.length === images.length &&
-      (images.length === 0 || cachedImagesRef[cachedImagesRef.length - 1]?.id === images[images.length - 1]?.id));
+      cachedImagesRef.every((img, idx) => img === images[idx]));
 
   let refs = cachedFaceRefs;
   let clusters = cachedClusters;
@@ -228,6 +253,7 @@ export function people(state: Persisted): Person[] {
     cachedImagesRef = images;
     cachedFaceRefs = refs;
     cachedClusters = clusters;
+    saveState({ ...state, clusters }).catch(() => {});
   }
 
   if (refs.length === 0 || clusters.length === 0) {

@@ -5,9 +5,17 @@ import path from 'path';
 export default defineConfig({
   plugins: [react()],
   resolve: {
-    alias: {
-      'react-native': 'react-native-web',
-    },
+    alias: [
+      // Must come first: the deep import is a more specific match.
+      {
+        find: 'react-native/Libraries/Utilities/codegenNativeComponent',
+        replacement: path.resolve(__dirname, 'web/codegenNativeComponentStub.js'),
+      },
+      // Anchored so it only rewrites the bare specifier. A plain string alias is a
+      // prefix match and would also rewrite deep `react-native/Libraries/...` imports,
+      // which don't exist in react-native-web.
+      { find: /^react-native$/, replacement: path.resolve(__dirname, 'node_modules/react-native-web') },
+    ],
     extensions: ['.web.tsx', '.web.ts', '.web.jsx', '.web.js', '.tsx', '.ts', '.jsx', '.js'],
   },
   define: {

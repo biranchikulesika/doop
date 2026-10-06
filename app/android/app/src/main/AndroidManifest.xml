@@ -28,5 +28,11 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
       </activity>
+
+      <provider
+        android:name="com.app.gallery.GalleryThumbnailProvider"
+        android:authorities="com.app.gallery.thumb"
+        android:exported="false"
+        android:grantUriPermissions="true" />
     </application>
 </manifest>

@@ -19,8 +19,6 @@ export type DecodedImage = {
 
 export const DECODE_MAX_EDGE = 1024;
 
-// Default initial persisted state for web demo if none exists in localStorage
-const DEMO_STATE_KEY = "gallery_index_state_v1";
 
 const DEMO_AVATARS: Record<string, string> = {
   "1:0": "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80",

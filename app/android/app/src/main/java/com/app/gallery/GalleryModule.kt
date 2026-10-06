@@ -58,7 +58,9 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
               MediaStore.Images.Media._ID,
               MediaStore.Images.Media.WIDTH,
               MediaStore.Images.Media.HEIGHT,
-              MediaStore.Images.Media.DATE_TAKEN)
+              MediaStore.Images.Media.DATE_TAKEN,
+              MediaStore.Images.Media.DATE_MODIFIED,
+              MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
       // DATE_TAKEN is null for images without EXIF, so DATE_MODIFIED breaks ties.
       val sort =
           "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_MODIFIED} DESC"
@@ -69,14 +71,26 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
             val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
             val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
             val dCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+            val mCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+            val bCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
             while (cursor.moveToNext()) {
               val id = cursor.getLong(idCol)
               val item: WritableMap = Arguments.createMap()
               item.putDouble("id", id.toDouble())
               item.putString("uri", uriFor(id.toDouble()).toString())
+              item.putString("thumbUri", "content://com.app.gallery.thumb/$id")
               item.putInt("width", cursor.getInt(wCol))
               item.putInt("height", cursor.getInt(hCol))
-              item.putDouble("dateTaken", cursor.getLong(dCol).toDouble())
+
+              val rawDate = if (!cursor.isNull(dCol)) cursor.getLong(dCol) else 0L
+              val modDate = if (!cursor.isNull(mCol)) cursor.getLong(mCol) else 0L
+              val dateTaken = if (rawDate > 0L) rawDate else (modDate * 1000L)
+              item.putDouble("dateTaken", dateTaken.toDouble())
+
+              val bucket = if (!cursor.isNull(bCol)) cursor.getString(bCol) else null
+              if (!bucket.isNullOrEmpty()) {
+                item.putString("location", bucket)
+              }
               out.pushMap(item)
             }
           }
@@ -108,7 +122,12 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
    * `scale` is uniform because inSampleSize and createScaledBitmap both scale
    * both axes by the same amount.
    */
-  private class Loaded(val bitmap: Bitmap, val scale: Float)
+  private class Loaded(
+      val bitmap: Bitmap,
+      val scale: Float,
+      val orientedW: Int,
+      val orientedH: Int
+  )
 
   private fun load(id: Double, maxEdge: Int): Loaded {
     val uri = uriFor(id)
@@ -149,7 +168,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     if (scaled !== decoded) decoded.recycle()
 
     val scale = scaled.width.toFloat() / orientedW
-    return Loaded(scaled, scale)
+    return Loaded(scaled, scale, orientedW, orientedH)
   }
 
   /** Raw RGBA bytes, base64 encoded, for feeding the ONNX models. */
@@ -198,7 +217,13 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   @ReactMethod
   fun writeText(name: String, text: String, promise: Promise) {
     try {
-      java.io.File(ctx.filesDir, name).writeText(text)
+      val f = java.io.File(ctx.filesDir, name)
+      val tmp = java.io.File(ctx.filesDir, "$name.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
+      tmp.writeText(text)
+      if (!tmp.renameTo(f)) {
+        tmp.copyTo(f, overwrite = true)
+        tmp.delete()
+      }
       promise.resolve(true)
     } catch (e: Exception) {
       promise.reject("write_failed", e)
@@ -228,7 +253,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     }
   }
 
-  /** Base64 JPEG of a box given in ORIGINAL image coordinates. */
+  /** Disk-cached JPEG thumbnail of a box given in detection or original coordinates. */
   @ReactMethod
   fun cropThumbnail(
       id: Double,
@@ -240,27 +265,83 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       promise: Promise
   ) {
     try {
-      val loaded = load(id, maxEdge)
+      val thumbsDir = java.io.File(ctx.cacheDir, "face_thumbs").apply { mkdirs() }
+      val targetMaxEdge = if (maxEdge <= 0) 256 else minOf(maxEdge, 1024)
+      val fileName = "face_${id.toLong()}_${left}_${top}_${right}_${bottom}_$targetMaxEdge.jpg"
+      val cachedFile = java.io.File(thumbsDir, fileName)
+
+      if (cachedFile.exists() && cachedFile.length() > 0) {
+        val result: WritableMap = Arguments.createMap()
+        result.putString("uri", "file://${cachedFile.absolutePath}")
+        promise.resolve(result)
+        return
+      }
+
+      val loaded = load(id, targetMaxEdge)
       val bitmap = loaded.bitmap
-      val scale = loaded.scale
-      val l = (left * scale).toInt().coerceIn(0, bitmap.width - 1)
-      val t = (top * scale).toInt().coerceIn(0, bitmap.height - 1)
-      val r = (right * scale).toInt().coerceIn(l + 1, bitmap.width)
-      val b = (bottom * scale).toInt().coerceIn(t + 1, bitmap.height)
+      val origMax = maxOf(loaded.orientedW, loaded.orientedH).toFloat()
+      val detScale = minOf(640f, origMax) / origMax
+      val detDimension = minOf(640f, origMax)
+
+      val isOriginalCoords = maxOf(right.toFloat(), bottom.toFloat()) > detDimension * 1.6f && origMax > 640f
+      val toBitmapScale = if (isOriginalCoords) loaded.scale else (loaded.scale / detScale)
+
+      var l = (left * toBitmapScale).toInt()
+      var t = (top * toBitmapScale).toInt()
+      var r = (right * toBitmapScale).toInt()
+      var b = (bottom * toBitmapScale).toInt()
+
+      if (l < 0) {
+        val shift = -l
+        l = 0
+        r = minOf(bitmap.width, r + shift)
+      }
+      if (t < 0) {
+        val shift = -t
+        t = 0
+        b = minOf(bitmap.height, b + shift)
+      }
+      if (r > bitmap.width) {
+        val shift = r - bitmap.width
+        r = bitmap.width
+        l = maxOf(0, l - shift)
+      }
+      if (b > bitmap.height) {
+        val shift = b - bitmap.height
+        b = bitmap.height
+        t = maxOf(0, t - shift)
+      }
+
+      l = l.coerceIn(0, bitmap.width - 1)
+      t = t.coerceIn(0, bitmap.height - 1)
+      r = r.coerceIn(l + 1, bitmap.width)
+      b = b.coerceIn(t + 1, bitmap.height)
+
       val cropped = Bitmap.createBitmap(bitmap, l, t, r - l, b - t)
       val longEdge = maxOf(cropped.width, cropped.height)
       val scaled =
-          if (longEdge <= maxEdge) cropped
+          if (longEdge <= targetMaxEdge) cropped
           else
               Bitmap.createScaledBitmap(
-                  cropped, cropped.width * maxEdge / longEdge, cropped.height * maxEdge / longEdge, true)
-      val out = ByteArrayOutputStream()
-      scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                  cropped, cropped.width * targetMaxEdge / longEdge, cropped.height * targetMaxEdge / longEdge, true)
+
+      val tmpFile = java.io.File(thumbsDir, "$fileName.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
+      java.io.FileOutputStream(tmpFile).use { out ->
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+      }
+      if (!tmpFile.renameTo(cachedFile)) {
+        if (!cachedFile.exists()) {
+          tmpFile.copyTo(cachedFile, overwrite = true)
+        }
+        tmpFile.delete()
+      }
+
       if (scaled !== cropped) scaled.recycle()
       cropped.recycle()
       bitmap.recycle()
+
       val result: WritableMap = Arguments.createMap()
-      result.putString("jpeg", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+      result.putString("uri", "file://${cachedFile.absolutePath}")
       promise.resolve(result)
     } catch (e: Exception) {
       promise.reject("crop_failed", e)

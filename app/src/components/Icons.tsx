@@ -1,5 +1,5 @@
 import React from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { Platform, View } from 'react-native';
 
 type IconProps = {
   size?: number;
@@ -204,5 +204,84 @@ export const IconSparkles = createSvgIcon(
   ),
   (color, size) => (
     <View style={{ width: size * 0.5, height: size * 0.5, backgroundColor: color, transform: [{ rotate: '45deg' }] }} />
+  )
+);
+
+export const IconMic = createSvgIcon(
+  () => (
+    <>
+      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+      <line x1="12" y1="19" x2="12" y2="22" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View
+        style={{
+          width: size * 0.36,
+          height: size * 0.56,
+          borderRadius: size * 0.18,
+          borderWidth: 1.8,
+          borderColor: color,
+        }}
+      />
+      <View
+        style={{
+          width: size * 0.62,
+          height: size * 0.34,
+          borderBottomLeftRadius: size * 0.31,
+          borderBottomRightRadius: size * 0.31,
+          borderWidth: 1.8,
+          borderColor: color,
+          borderTopWidth: 0,
+          position: 'absolute',
+          top: size * 0.32,
+        }}
+      />
+      <View
+        style={{
+          width: 2,
+          height: size * 0.2,
+          backgroundColor: color,
+          position: 'absolute',
+          bottom: 1,
+        }}
+      />
+    </View>
+  )
+);
+
+export const IconArrowUp = createSvgIcon(
+  () => (
+    <>
+      <line x1="12" y1="19" x2="12" y2="5" />
+      <polyline points="5 12 12 5 19 12" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View
+        style={{
+          width: size * 0.44,
+          height: size * 0.44,
+          borderTopWidth: 2,
+          borderLeftWidth: 2,
+          borderColor: color,
+          transform: [{ rotate: '45deg' }],
+          position: 'absolute',
+          top: size * 0.16,
+        }}
+      />
+      <View
+        style={{
+          width: 2,
+          height: size * 0.52,
+          backgroundColor: color,
+          position: 'absolute',
+          bottom: size * 0.14,
+        }}
+      />
+    </View>
   )
 );
