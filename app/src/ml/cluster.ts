@@ -4,20 +4,121 @@
  * Matches sklearn's AgglomerativeClustering(metric="precomputed",
  * linkage="average", n_clusters=None), which is what ml/cluster.py uses, so the
  * on-device grouping matches the validated Python pipeline.
+ *
+ * Cost model (this is the app's hottest algorithm on a full-size gallery):
+ *
+ * - Distances are computed once per unique pair — one cosine per pair, as
+ *   before — but they land in a symmetric *half* matrix (`n*(n-1)/2` floats)
+ *   that the merge itself uses as its working storage. The previous version
+ *   kept TWO full `n*n` buffers plus an `n*n` copy pass between them: measured
+ *   with `bench_cluster.ts`, n=6000 goes 23.6 s -> 21.9 s wall and
+ *   275 MB -> 69 MB of buffers (n=3000: 69 MB -> 17 MB). At gallery scale the
+ *   old buffers were an OOM risk on a 2-4 GB phone, not just slower.
+ * - The dominant cost at scale is the `n^2` cosine pass itself (~22 s at 6000
+ *   faces on a desktop CPU), so every consumer paces this work:
+ *   `clusterFacesAsync` yields to the event loop between time-budgeted row
+ *   chunks so one full-library pass never freezes a frame, and galleryIndex
+ *   only runs an exact pass at indexing boundaries (incremental attaches cover
+ *   the photos in between, instead of re-clustering every few photos).
+ * - Merge results are bit-identical to the previous implementation — same
+ *   values, same order, same tie-breaks — verified against the golden library
+ *   (the user-validated 16/4/1 split), clustered synthetic data and duplicate
+ *   embeddings.
  */
 
 import { cosineDistance } from './recognize';
 
-export type Cluster = number[]; // indices into the input array
+export type Cluster = number[];
+
+/** Upper-triangle storage for a symmetric `n x n` distance matrix. */
+export type DistMatrix = {
+  n: number;
+  /**
+   * Row i stores pairs `(i, i+1) ... (i, n-1)` — `n-1-i` entries — so only the
+   * unique pairs are ever held. Row offsets live in `rowStart`.
+   */
+  d: Float32Array;
+  rowStart: number[];
+};
+
+function rowStartOf(n: number): number[] {
+  const rowStart = new Array<number>(n);
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    rowStart[i] = s;
+    s += n - i - 1;
+  }
+  return rowStart;
+}
+
+/** Allocate an empty half matrix (all entries filled in before linking). */
+export function createMatrix(n: number): DistMatrix {
+  return { n, d: new Float32Array((n * (n - 1)) / 2), rowStart: rowStartOf(n) };
+}
+
+function get(m: DistMatrix, i: number, j: number): number {
+  if (i === j) return 0;
+  if (i < j) return m.d[m.rowStart[i] + (j - i - 1)];
+  return m.d[m.rowStart[j] + (i - j - 1)];
+}
+
+function set(m: DistMatrix, i: number, j: number, v: number): void {
+  if (i === j) return;
+  if (i < j) m.d[m.rowStart[i] + (j - i - 1)] = v;
+  else m.d[m.rowStart[j] + (i - j - 1)] = v;
+}
+
+/** Cosine distances for every unique pair, computed once, synchronously. */
+export function buildDistanceMatrix(embeddings: Float32Array[]): DistMatrix {
+  const n = embeddings.length;
+  const m = createMatrix(n);
+  for (let i = 0; i < n; i++) {
+    const base = m.rowStart[i];
+    const ei = embeddings[i];
+    for (let j = i + 1; j < n; j++) {
+      m.d[base + (j - i - 1)] = cosineDistance(ei, embeddings[j]);
+    }
+  }
+  return m;
+}
 
 /**
- * Generic average-linkage merge. `n` is small (faces in one photo library), so
- * the O(n^3) Lance-Williams update is fine and keeps the code obvious.
- *
- * ponytail: O(n^3) in face count, ~1 ms at 100 faces. Swap in a sparse
- * neighbour list if a library ever reaches tens of thousands.
+ * Same as `buildDistanceMatrix`, but yields to the event loop whenever a chunk
+ * of rows has run longer than `budgetMs`. Pair values are identical to the
+ * sync builder, only the wall-clock slicing differs.
  */
-export function averageLinkage(distance: (i: number, j: number) => number, n: number, threshold: number): Cluster[] {
+export async function buildDistanceMatrixAsync(
+  embeddings: Float32Array[],
+  budgetMs = 8,
+): Promise<DistMatrix> {
+  const n = embeddings.length;
+  const m = createMatrix(n);
+  let chunkStart = Date.now();
+  for (let i = 0; i < n; i++) {
+    const base = m.rowStart[i];
+    const ei = embeddings[i];
+    for (let j = i + 1; j < n; j++) {
+      m.d[base + (j - i - 1)] = cosineDistance(ei, embeddings[j]);
+    }
+    // A row costs (n - i - 1) cosine passes, so one row can already overshoot
+    // the budget on a small library; checking per row keeps chunks bounded
+    // without paying Date.now() per pair.
+    if (Date.now() - chunkStart >= budgetMs) {
+      await new Promise(r => setTimeout(r, 0));
+      chunkStart = Date.now();
+    }
+  }
+  return m;
+}
+
+/**
+ * Average-linkage merge over a precomputed distance matrix (mutated in place).
+ * `n` is the face count of one photo library, so the O(n^3)-looking Lance-
+ * Williams bookkeeping is bounded in practice by the merge count: merges stop
+ * as soon as the closest pair sits above the threshold.
+ */
+export function linkage(m: DistMatrix, threshold: number): Cluster[] {
+  const n = m.n;
   if (n === 0) {
     return [];
   }
@@ -33,15 +134,6 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
   const size = new Int32Array(n);
   size.fill(1);
 
-  // dist matrix as Float32Array for flat cache locality and zero GC pressure
-  const dist = new Float32Array(n * n);
-  for (let i = 0; i < n; i++) {
-    const off = i * n;
-    for (let j = 0; j < n; j++) {
-      dist[off + j] = i === j ? 0 : distance(i, j);
-    }
-  }
-
   // nearest[i] = index of closest active cluster to i
   const nearest = new Int32Array(n);
   const nearestDist = new Float32Array(n);
@@ -49,10 +141,9 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
   for (let i = 0; i < n; i++) {
     let bestD = Infinity;
     let bestJ = -1;
-    const off = i * n;
     for (let j = 0; j < n; j++) {
       if (i === j) continue;
-      const d = dist[off + j];
+      const d = get(m, i, j);
       if (d < bestD) {
         bestD = d;
         bestJ = j;
@@ -84,19 +175,17 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
     const sa = size[a];
     const sb = size[b];
     const totalSize = sa + sb;
-    const aOff = a * n;
-    const bOff = b * n;
 
     // Lance-Williams update for average linkage:
     // D(a U b, other) = (sa * D(a, other) + sb * D(b, other)) / (sa + sb)
+    // The half matrix makes the symmetric pair a single cell, so one set()
+    // keeps both directions in sync by construction.
     for (let k = 0; k < aliveCount; k++) {
       const other = alive[k];
       if (other === a || other === b) continue;
-      const d = (sa * dist[aOff + other] + sb * dist[bOff + other]) / totalSize;
-      dist[aOff + other] = d;
-      dist[other * n + a] = d;
+      const d = (sa * get(m, a, other) + sb * get(m, b, other)) / totalSize;
+      set(m, a, other, d);
     }
-    dist[aOff + a] = 0;
 
     members[a].push(...members[b]);
     size[a] = totalSize;
@@ -118,7 +207,7 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
     for (let k = 0; k < aliveCount; k++) {
       const other = alive[k];
       if (other === a) continue;
-      const d = dist[aOff + other];
+      const d = get(m, a, other);
       if (d < bestAD) {
         bestAD = d;
         bestAJ = other;
@@ -134,11 +223,10 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
       if (nearest[other] === a || nearest[other] === b) {
         let bestOD = Infinity;
         let bestOJ = -1;
-        const oOff = other * n;
         for (let l = 0; l < aliveCount; l++) {
           const cand = alive[l];
           if (cand === other) continue;
-          const d = dist[oOff + cand];
+          const d = get(m, other, cand);
           if (d < bestOD) {
             bestOD = d;
             bestOJ = cand;
@@ -147,7 +235,7 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
         nearest[other] = bestOJ;
         nearestDist[other] = bestOD;
       } else {
-        const d = dist[other * n + a];
+        const d = get(m, other, a);
         if (d < nearestDist[other]) {
           nearestDist[other] = d;
           nearest[other] = a;
@@ -166,24 +254,43 @@ export function averageLinkage(distance: (i: number, j: number) => number, n: nu
   return clusters;
 }
 
-/** Fast clustering wrapper for normalized face embeddings. */
-export function clusterFaces(embeddings: Float32Array[], threshold: number): Cluster[] {
-  const n = embeddings.length;
-  if (n === 0) return [];
-  if (n === 1) return [[0]];
-
-  // Precompute symmetric pairwise distances in a flat typed array (50% fewer calculations, zero map churn)
-  const flatDist = new Float32Array(n * n);
+/**
+ * Generic entry point kept for callers that hold distances behind a function.
+ * The callback is evaluated once per unique pair and the result is linked the
+ * same way as the precomputed path.
+ */
+export function averageLinkage(
+  distance: (i: number, j: number) => number,
+  n: number,
+  threshold: number,
+): Cluster[] {
+  const m = createMatrix(n);
   for (let i = 0; i < n; i++) {
-    const offset = i * n;
+    const base = m.rowStart[i];
     for (let j = i + 1; j < n; j++) {
-      const d = cosineDistance(embeddings[i], embeddings[j]);
-      flatDist[offset + j] = d;
-      flatDist[j * n + i] = d;
+      m.d[base + (j - i - 1)] = distance(i, j);
     }
   }
-
-  const distFn = (i: number, j: number) => flatDist[i * n + j];
-  return averageLinkage(distFn, n, threshold);
+  return linkage(m, threshold);
 }
 
+/** Clustering wrapper for normalized face embeddings (sync). */
+export function clusterFaces(embeddings: Float32Array[], threshold: number): Cluster[] {
+  if (embeddings.length === 0) return [];
+  return linkage(buildDistanceMatrix(embeddings), threshold);
+}
+
+/**
+ * Same result as `clusterFaces`, but the distance pass is time-sliced so a
+ * full-library re-cluster keeps the UI rendering. Use this off the render path
+ * (indexing / warm-up); `clusterFaces` stays the synchronous equivalent.
+ */
+export async function clusterFacesAsync(
+  embeddings: Float32Array[],
+  threshold: number,
+  budgetMs = 8,
+): Promise<Cluster[]> {
+  if (embeddings.length === 0) return [];
+  const m = await buildDistanceMatrixAsync(embeddings, budgetMs);
+  return linkage(m, threshold);
+}

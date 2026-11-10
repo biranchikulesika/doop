@@ -24,7 +24,13 @@ export type DecodedImage = {
   rgba: Uint8Array;
 };
 
-/** Long edge the decoder targets. 640 matches SCRFD's native 640 input. */
+/**
+ * Long edge the decoder targets — and, on Android, the side of the exact
+ * square letterbox decodeImage returns (width === height === 640): Kotlin now
+ * does the downscale + letterbox natively (mirroring the old JS letterbox in
+ * scrfd.ts), so JS only base64-decodes and normalizes. 640 matches SCRFD's
+ * native input.
+ */
 export const DECODE_MAX_EDGE = 640;
 
 function required<T>(value: T | undefined | null, what: string): T {
@@ -102,6 +108,11 @@ export const GalleryNative = {
     return r.uri || (r.jpeg ? `data:image/jpeg;base64,${r.jpeg}` : '');
   },
 
+  sharePhoto: (mimeType: string, uri: string): Promise<void> =>
+    required(Gallery, 'Gallery').sharePhoto(mimeType, uri),
+  deletePhoto: (id: number): Promise<boolean> => required(Gallery, 'Gallery').deletePhoto(id),
+  getMetadata: (id: number): Promise<Record<string, unknown>> =>
+    required(Gallery, 'Gallery').getMetadata(id),
   readText: (name: string): Promise<string | null> => required(Gallery, 'Gallery').readText(name),
   writeText: (name: string, text: string): Promise<boolean> =>
     required(Gallery, 'Gallery').writeText(name, text),

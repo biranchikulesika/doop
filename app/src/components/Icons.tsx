@@ -207,6 +207,161 @@ export const IconSparkles = createSvgIcon(
   )
 );
 
+;export const IconHeart = createSvgIcon(
+  (color, _sw, filled) => (
+    <path
+      d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z"
+      fill={filled ? color : 'none'}
+      stroke={color}
+      strokeWidth={2}
+      strokeLinejoin="round"
+    />
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size }}>
+      {/* Two lobes */}
+      <View
+        style={{
+          position: 'absolute',
+          left: size * 0.02,
+          top: size * 0.06,
+          width: size * 0.5,
+          height: size * 0.5,
+          borderRadius: size * 0.25,
+          backgroundColor: color,
+        }}
+      />
+      <View
+        style={{
+          position: 'absolute',
+          left: size * 0.48,
+          top: size * 0.06,
+          width: size * 0.5,
+          height: size * 0.5,
+          borderRadius: size * 0.25,
+          backgroundColor: color,
+        }}
+      />
+      {/* Point */}
+      <View
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: size * 0.2,
+          width: 0,
+          height: 0,
+          borderLeftWidth: size * 0.5,
+          borderRightWidth: size * 0.5,
+          borderTopWidth: size * 0.62,
+          borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
+          borderTopColor: color,
+        }}
+      />
+    </View>
+  )
+);
+
+export const IconShare = createSvgIcon(
+  () => (
+    <>
+      <circle cx="18" cy="5" r="2.6" />
+      <circle cx="6" cy="12" r="2.6" />
+      <circle cx="18" cy="19" r="2.6" />
+      <line x1="8.3" y1="13.4" x2="15.7" y2="17.6" />
+      <line x1="15.7" y1="6.4" x2="8.3" y2="10.6" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size }}>
+      {/* Connectors first so the node dots paint over their ends. */}
+      <View
+        style={{
+          position: 'absolute',
+          left: size * 0.17,
+          top: size * 0.33 - 1,
+          width: size * 0.66,
+          height: 2,
+          backgroundColor: color,
+          borderRadius: 1,
+          transform: [{ rotate: '-28deg' }],
+        }}
+      />
+      <View
+        style={{
+          position: 'absolute',
+          left: size * 0.17,
+          top: size * 0.67 - 1,
+          width: size * 0.66,
+          height: 2,
+          backgroundColor: color,
+          borderRadius: 1,
+          transform: [{ rotate: '28deg' }],
+        }}
+      />
+      <View style={{ position: 'absolute', left: size * 0.07, top: size * 0.39, width: size * 0.22, height: size * 0.22, borderRadius: size * 0.11, backgroundColor: color }} />
+      <View style={{ position: 'absolute', left: size * 0.71, top: size * 0.05, width: size * 0.22, height: size * 0.22, borderRadius: size * 0.11, backgroundColor: color }} />
+      <View style={{ position: 'absolute', left: size * 0.71, top: size * 0.73, width: size * 0.22, height: size * 0.22, borderRadius: size * 0.11, backgroundColor: color }} />
+    </View>
+  )
+);
+
+export const IconDelete = createSvgIcon(
+  () => (
+    <>
+      <polyline points="3 6 5 6 21 6" />
+      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+      <line x1="10" y1="11" x2="10" y2="17" />
+      <line x1="14" y1="11" x2="14" y2="17" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size }}>
+      {/* Handle */}
+      <View style={{ position: 'absolute', left: size * 0.42, top: size * 0.13, width: size * 0.16, height: 2, backgroundColor: color, borderRadius: 1 }} />
+      {/* Lid */}
+      <View style={{ position: 'absolute', left: size * 0.17, top: size * 0.2, width: size * 0.66, height: 2, backgroundColor: color, borderRadius: 1 }} />
+      {/* Bin body */}
+      <View
+        style={{
+          position: 'absolute',
+          left: size * 0.27,
+          top: size * 0.29,
+          width: size * 0.46,
+          height: size * 0.5,
+          borderLeftWidth: 2,
+          borderRightWidth: 2,
+          borderBottomWidth: 2,
+          borderColor: color,
+          borderBottomLeftRadius: size * 0.08,
+          borderBottomRightRadius: size * 0.08,
+        }}
+      />
+      {/* Ribs */}
+      <View style={{ position: 'absolute', left: size * 0.41, top: size * 0.4, width: 2, height: size * 0.24, backgroundColor: color }} />
+      <View style={{ position: 'absolute', left: size * 0.57, top: size * 0.4, width: 2, height: size * 0.24, backgroundColor: color }} />
+    </View>
+  )
+);
+
+/** Vertical three-dot overflow menu. */
+export const IconMoreVertical = createSvgIcon(
+  color => (
+    <>
+      <circle cx="12" cy="5" r="1.8" fill={color} stroke="none" />
+      <circle cx="12" cy="12" r="1.8" fill={color} stroke="none" />
+      <circle cx="12" cy="19" r="1.8" fill={color} stroke="none" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.18, height: size * 0.18, borderRadius: size * 0.09, backgroundColor: color, marginBottom: size * 0.12 }} />
+      <View style={{ width: size * 0.18, height: size * 0.18, borderRadius: size * 0.09, backgroundColor: color, marginBottom: size * 0.12 }} />
+      <View style={{ width: size * 0.18, height: size * 0.18, borderRadius: size * 0.09, backgroundColor: color }} />
+    </View>
+  )
+);
+
 export const IconMic = createSvgIcon(
   () => (
     <>

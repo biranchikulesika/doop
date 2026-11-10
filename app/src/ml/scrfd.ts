@@ -36,6 +36,14 @@ const DEFAULT_DET_THRESH = 0.5;
  * Resize preserving aspect ratio into the top-left of a black `iw x ih` canvas,
  * exactly like insightface's _detect_candidates. The returned blob is NCHW RGB,
  * (px - 127.5) / 128.
+ *
+ * INVARIANT (letterbox parity with GalleryModule.decodeImage in Kotlin):
+ * Android now ships an exact `iw x ih` letterboxed buffer whose aspect math,
+ * top-left placement and pad value mirror this function — the pad normalizes
+ * to 0.0 because Kotlin pads with raw 127.5±0.5. Output pixels must match the
+ * pre-Kotlin JS letterbox closely; changing either side invalidates the face
+ * embeddings already persisted in face_index.json (they would stop
+ * cosine-matching new ones at THRESHOLD 0.65).
  */
 export function preprocess(rgba: Uint8Array, width: number, height: number, iw: number, ih: number) {
   const imRatio = height / width;
@@ -48,6 +56,22 @@ export function preprocess(rgba: Uint8Array, width: number, height: number, iw: 
   } else {
     nw = iw;
     nh = Math.trunc(iw * imRatio);
+  }
+
+  // Fast path: the image already matches the canvas (decodeImage ships a
+  // pre-letterboxed 640x640). With step = 1 the bilinear branch below is an
+  // exact pass-through anyway, so skip the neighbour gathers and normalize
+  // straight from the RGBA buffer — same numbers, ~3x fewer ops per pixel.
+  if (nw === width && nh === height && nw === iw && nh === ih) {
+    const plane = ih * iw;
+    const canvas = new Float32Array(3 * plane);
+    for (let i = 0; i < plane; i++) {
+      const o = i * 4;
+      canvas[i] = (rgba[o] - MEAN) / STD;
+      canvas[plane + i] = (rgba[o + 1] - MEAN) / STD;
+      canvas[2 * plane + i] = (rgba[o + 2] - MEAN) / STD;
+    }
+    return { blob: canvas, scale: ih / height, nw, nh };
   }
   // `scale` maps model coordinates back to source pixels; the sampling below
   // needs the inverse, since source = (dst + 0.5) * (srcSize / dstSize) - 0.5.

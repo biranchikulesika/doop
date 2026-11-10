@@ -67,7 +67,19 @@ export type Face = {
   embedding: Float32Array;
 };
 
-/** Detect and embed every face in one image. */
+/**
+ * Detect and embed every face in one image.
+ *
+ * INVARIANT (letterbox parity): on Android the native side
+ * (GalleryModule.decodeImage) now downscales AND letterboxes into an exact
+ * 640x640 RGBA buffer before it crosses the bridge — aspect math, top-left
+ * placement and pad value all mirror src/ml/scrfd.ts `preprocess`, which here
+ * takes a normalize-only fast path for the pre-letterboxed input. The pixel
+ * pipeline output must match the pre-Kotlin JS letterbox closely; changing
+ * either side (Kotlin letterbox or JS preprocess/normalize) invalidates the
+ * embeddings already persisted in face_index.json — new ones would stop
+ * cosine-matching the stored ones at THRESHOLD 0.65.
+ */
 export async function facesIn(
   rgba: Uint8Array,
   width: number,

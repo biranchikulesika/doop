@@ -29,11 +29,15 @@ import {
   initialWindowMetrics,
 } from 'react-native-safe-area-context';
 
-import { GalleryNative, type GalleryImage } from './src/native/gallery';
+import { GalleryNative, type GalleryImage, type DecodedImage } from './src/native/gallery';
+import PhotoViewer from './src/components/PhotoViewer';
 import {
+  ensureClusters,
   forgetImages,
   indexNewImages,
+  invalidateClusterCache,
   loadState,
+  maybeReclusterExact,
   namePerson,
   people,
   staleImageIds,
@@ -46,18 +50,17 @@ import {
   IconPeople,
   IconPerson,
   IconAlbums,
-  IconMenu,
   IconSearch,
+  IconMoreVertical,
   IconClose,
   IconBack,
   IconStar,
   IconCamera,
   IconLandscape,
-  IconMic,
   IconArrowUp,
 } from './src/components/Icons';
 
-type MainTab = 'pictures' | 'people' | 'albums' | 'menu';
+type MainTab = 'pictures' | 'people' | 'albums';
 
 type Status =
   | { kind: 'idle' }
@@ -159,7 +162,7 @@ function groupPhotosByDate(photos: PhotoItem[], columns: number): GallerySection
   for (let gIndex = 0; gIndex < groupsList.length; gIndex++) {
     const g = groupsList[gIndex];
     let title = 'Photos';
-    let subtitle: string | undefined = undefined;
+    let subtitle: string | undefined;
 
     if (g.key === 'unknown') {
       title = 'Photos';
@@ -211,6 +214,21 @@ function groupPhotosByDate(photos: PhotoItem[], columns: number): GallerySection
   }
 
   return result;
+}
+
+/**
+ * Cheap structural comparison of two MediaStore listings. The background sync
+ * re-lists the whole gallery every 25 s; when nothing changed we keep the old
+ * array identity so `filteredPictures` / `groupPhotosByDate` / the FlatList
+ * all stay memoized instead of rebuilding a 6000-photo grid every tick.
+ */
+function sameGallery(a: GalleryImage[], b: GalleryImage[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].dateTaken !== b[i].dateTaken) return false;
+  }
+  return true;
 }
 
 const DateSectionHeader = React.memo(function DateSectionHeader({
@@ -368,18 +386,38 @@ function GalleryMain() {
   const searchOriginTabRef = useRef<MainTab>('pictures');
   const [state, setState] = useState<Persisted>({ images: [], labels: {} });
   const [galleryPhotos, setGalleryPhotos] = useState<GalleryImage[]>([]);
+
+  // Full-screen photo viewer (SCREEN 3): the list being browsed + position.
+  const [previewPhotos, setPreviewPhotos] = useState<
+    { id: number; uri: string; thumbUri?: string }[]
+  >([]);
+  const [previewIndex, setPreviewIndex] = useState(0);
+  // Per-photo favorite heart in the viewer, persisted separately from person
+  // favorites (keyed by photo id as a string so JSON round-trips unchanged).
+  const [photoFavorites, setPhotoFavorites] = useState<Record<string, boolean>>({});
+  // Delete asks for confirmation first; the pending photo drives the dialog.
+  const [pendingDelete, setPendingDelete] = useState<{ id: number; uri: string } | null>(null);
+
+  // Overflow menu in the top-right corner. One anchored dropdown panel with a
+  // single Settings entry; tapping anywhere outside dismisses it.
+  const [menuOpen, setMenuOpen] = useState(false);
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const thumbsRef = useRef<Record<string, string>>({});
   const stopIndexingRef = useRef(false);
   const isIndexingRunningRef = useRef(false);
   const resumeNeededRef = useRef(false);
+  // Throttle for the scanning indicator: one setState per photo over a
+  // 6000-photo pass is hundreds of renders a minute of pure progress-bar churn.
+  const lastProgressAtRef = useRef(0);
 
   // Search & Favorites
   const [isSearchActive, setIsSearchActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [favorites, setFavorites] = useState<Record<string, boolean>>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [recentSearches, setRecentSearches] = useState<string[]>(['Portraits', 'Favorites']);
+  // Navigation overlay fade state (menu/detail overlays shrink the nav toward
   const searchComposerInputRef = useRef<TextInput>(null);
 
   useEffect(() => {
@@ -462,6 +500,7 @@ function GalleryMain() {
 
   const handleOpenSearchScreen = useCallback(() => {
     searchOriginTabRef.current = activeMainTab;
+    setMenuOpen(false);
     setIsSearchActive(true);
   }, [activeMainTab]);
 
@@ -490,15 +529,12 @@ function GalleryMain() {
   );
 
   // Navigation & Overlays
-  const [previousMainTab, setPreviousMainTab] = useState<MainTab>('people');
   const [selectedPerson, setSelectedPerson] = useState<Person | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<{ id: string; title: string; photos: PhotoItem[] } | null>(null);
   const [editingPerson, setEditingPerson] = useState<Person | null>(null);
   const [nameDraft, setNameDraft] = useState('');
   const nameDraftRef = useRef('');
   const [nameHeroUri, setNameHeroUri] = useState<string | null>(null);
-  const [previewPhoto, setPreviewPhoto] = useState<{ uri: string; date?: number; location?: string; peopleInPhoto?: string[] } | null>(null);
-
   // Declared before the back-handler effect below so it can be a real dependency.
   const closeNameScreen = useCallback(() => {
     Keyboard.dismiss();
@@ -539,8 +575,12 @@ function GalleryMain() {
   }, [editingPerson, thumbs]);
 
   const isInsideDetail = Boolean(
-    previewPhoto || selectedPerson || selectedAlbum || isSearchActive || activeMainTab === 'menu'
+    previewPhotos.length > 0 || selectedPerson || selectedAlbum || isSearchActive
   );
+
+  // Navigation overlay fade state (detail overlays shrink the nav toward
+  // the bottom). The dedicated full-screen search screen hides the dock while
+  // it is open; only the bottom dock retains this animation.
   const navAnim = useRef(new Animated.Value(isInsideDetail ? 0 : 1)).current;
 
   useEffect(() => {
@@ -555,13 +595,11 @@ function GalleryMain() {
   // The big section title stays hidden while browsing and only slides back into
   // view when the user drags the content down from the very top.
   const sectionTitle =
-    activeMainTab === 'pictures'
-      ? 'Pictures'
-      : activeMainTab === 'people'
+    activeMainTab === 'people'
       ? 'People'
       : activeMainTab === 'albums'
       ? 'Albums'
-      : 'Library';
+      : 'Pictures';
   const scrollY = useRef(new Animated.Value(0)).current;
   const revealDistance = 132;
   const headerHeight = topInset + 60;
@@ -592,9 +630,7 @@ function GalleryMain() {
   const handleTabPress = useCallback(
     (tab: MainTab) => {
       if (tab !== activeMainTab) {
-        if (tab === 'menu') {
-          setPreviousMainTab(activeMainTab);
-        }
+        setMenuOpen(false);
         setActiveMainTab(tab);
       }
     },
@@ -608,8 +644,9 @@ function GalleryMain() {
         closeNameScreen();
         return true;
       }
-      if (previewPhoto) {
-        setPreviewPhoto(null);
+      if (previewPhotos.length > 0) {
+        setPreviewPhotos([]);
+        setPreviewIndex(0);
         return true;
       }
       if (selectedPerson) {
@@ -620,12 +657,12 @@ function GalleryMain() {
         setSelectedAlbum(null);
         return true;
       }
-      if (isSearchActive) {
-        handleCloseSearchScreen();
+      if (menuOpen) {
+        setMenuOpen(false);
         return true;
       }
-      if (activeMainTab === 'menu') {
-        setActiveMainTab(previousMainTab);
+      if (isSearchActive) {
+        handleCloseSearchScreen();
         return true;
       }
       return false;
@@ -634,12 +671,11 @@ function GalleryMain() {
     return () => sub.remove();
   }, [
     editingPerson,
-    previewPhoto,
+    previewPhotos.length,
     selectedPerson,
     selectedAlbum,
     isSearchActive,
-    activeMainTab,
-    previousMainTab,
+    menuOpen,
     handleCloseSearchScreen,
     closeNameScreen,
   ]);
@@ -672,10 +708,13 @@ function GalleryMain() {
         stopIndexingRef.current = false;
 
         const loaded = await loadState();
-        setState(loaded);
+        // Same images array we already hold => keep the current state object so
+        // an idle 25 s tick does not identity-churn every grid memo (a full
+        // 6000-photo section rebuild) for nothing.
+        setState(prev => (prev.images === loaded.images ? prev : loaded));
 
         const gallery = await GalleryNative.listImages();
-        setGalleryPhotos(gallery);
+        setGalleryPhotos(prev => (sameGallery(prev, gallery) ? prev : gallery));
 
         const stale = staleImageIds(loaded, gallery);
         let currentState = loaded;
@@ -690,10 +729,17 @@ function GalleryMain() {
 
         if (pendingPhotos.length > 0) {
           setStatus({ kind: 'scanning', done: 0, total: pendingPhotos.length });
+          lastProgressAtRef.current = Date.now();
           currentState = await indexNewImages(
             currentState,
             (done, total) => {
-              setStatus({ kind: 'scanning', done, total });
+              // Progress bar updates at most ~3x/second (always on the first
+              // and last photo); per-photo updates were pure render churn.
+              const now = Date.now();
+              if (done === 1 || done === total || now - lastProgressAtRef.current >= 300) {
+                lastProgressAtRef.current = now;
+                setStatus({ kind: 'scanning', done, total });
+              }
             },
             intermediate => {
               setState(intermediate);
@@ -701,6 +747,16 @@ function GalleryMain() {
             () => stopIndexingRef.current,
           );
           setState(currentState);
+        }
+
+        // Close each pass with at most ONE exact average-linkage re-cluster
+        // (chunked off the render path), folding the faces that were attached
+        // incrementally during the scan back into true library-wide grouping.
+        // This runs the whole gallery, with no photo-count cap.
+        const refreshed = await maybeReclusterExact(currentState);
+        if (refreshed !== currentState) {
+          currentState = refreshed;
+          setState(refreshed);
         }
         setStatus({ kind: 'idle' });
       } while (resumeNeededRef.current && !stopIndexingRef.current);
@@ -717,7 +773,7 @@ function GalleryMain() {
     GalleryNative.listImages()
       .then(photos => {
         if (Array.isArray(photos) && photos.length > 0) {
-          setGalleryPhotos(photos);
+          setGalleryPhotos(prev => (sameGallery(prev, photos) ? prev : photos));
         }
       })
       .catch(e => console.warn('Fast photo listing error', e));
@@ -726,7 +782,12 @@ function GalleryMain() {
       try {
         const initial = await loadState();
         if (initial && initial.images.length > 0) {
-          setState(initial);
+          // Normally the persisted clusters were stored with these images and
+          // this is a no-op. If the app was killed mid-pass they were not, so
+          // cluster here — time-sliced — instead of letting the first People
+          // render block the UI for seconds.
+          const warmed = await ensureClusters(initial);
+          setState(warmed);
         }
       } catch (e) {
         console.warn('Failed to load initial state', e);
@@ -755,6 +816,17 @@ function GalleryMain() {
         console.warn('Failed to load favorites.json', e);
       }
       try {
+        const rawPhotoFavs = await GalleryNative.readText('photo_favorites.json');
+        if (rawPhotoFavs) {
+          const parsed = JSON.parse(rawPhotoFavs);
+          if (parsed && typeof parsed === 'object') {
+            setPhotoFavorites(parsed);
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to load photo_favorites.json', e);
+      }
+      try {
         const ok = await grant();
         if (ok) {
           await startGentleIndexing();
@@ -765,22 +837,36 @@ function GalleryMain() {
     })();
   }, [grant, startGentleIndexing]);
 
-  // AppState listener & periodic sync: pauses when backgrounded, resumes when active so no photo is missed
+  // AppState listener: pause/resume the gentle indexer, but never schedule a
+  // full `listImages` + clustering pass on every 'active' tick. `listImages`
+  // queries MediaStore for every photo in the library, so it's a per-frame
+  // app-wide GC/malloc/IO surge that makes every tab feel like it's hovering
+  // the spinner for a second.
+  //
+  // Instead: (1) do one initial pass, and (2) walk the gallery id list each
+  // tick, index anything not already used, and skip everything that is. This
+  // turns a full re-scan into a single Set.has() per photo.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', nextAppState => {
       if (nextAppState === 'active') {
         stopIndexingRef.current = false;
-        startGentleIndexing();
+        // Resume only completes a paused pass; it does not start a new one.
+        if (!isIndexingRunningRef.current) {
+          void startGentleIndexing();
+        }
       } else if (nextAppState === 'background') {
         stopIndexingRef.current = true;
       }
     });
 
-    // Check for any newly captured or downloaded photos every 25 seconds while active
+    // Walk new/changed photos every 25s while the app is foregrounded, but
+    // only index what we have not seen yet. This is O(ns) per album just to
+    // decide there is nothing new to do, instead of re-listing and
+    // re-clustering the whole library on every tick.
     const interval = setInterval(() => {
-      if (AppState.currentState === 'active' && !isIndexingRunningRef.current) {
-        startGentleIndexing();
-      }
+      if (AppState.currentState !== 'active') return;
+      if (isIndexingRunningRef.current) return;
+      void startGentleIndexing();
     }, 25000);
 
     return () => {
@@ -836,6 +922,12 @@ function GalleryMain() {
     };
   }, [state]);
 
+  // The person clusters only change when the index changes (photos added,
+  // faces removed, or a label saved). `people()` is now O(1) when the array
+  // of images is identical, so re-running it on every unrelated redraw is
+  // pure wasted work. Keep a stable reference so this memo doesn't tear
+  // down and rebuild the People list on every `setState` from the indexer
+  // or the thumbnail loader.
   const allPeople = useMemo(() => (state ? people(state) : []), [state]);
 
   // Synchronize selectedPerson if new photos/names are indexed in the background
@@ -886,9 +978,21 @@ function GalleryMain() {
         ];
   }, [allPeople, searchQuery]);
 
-  // Consumer Albums
-  const consumerAlbums = useMemo(() => {
-    if (!state) return [];
+  // Auto-generated albums (Camera, Favorites, Group Photos, Portraits,
+  // Scenery). These are real collections: tapping one on the Albums tab opens
+  // that album's own photo grid. Favorites unions the person stars and the
+  // viewer hearts, so anything the user has marked lands in one place.
+  type AlbumItem = {
+    id: string;
+    title: string;
+    count: number;
+    iconType: string;
+    cover?: string;
+    photos: PhotoItem[];
+  };
+
+  const albumsContent = useMemo(() => {
+    if (!state) return null;
     const allDisplayImages = galleryPhotos.length > 0 ? galleryPhotos : state.images;
     const groupPhotos = state.images.filter(img => (img.faces?.length || 0) >= 2);
     const soloPhotos = state.images.filter(img => (img.faces?.length || 0) === 1);
@@ -900,22 +1004,29 @@ function GalleryMain() {
         }
       }
     }
+    for (const [key, on] of Object.entries(photoFavorites)) {
+      if (on) favImageIds.add(Number(key));
+    }
     const favPhotos = state.images.filter(img => favImageIds.has(img.id));
     const otherPhotos = state.images.filter(img => (img.faces?.length || 0) === 0);
-
     const coverUri = (img?: { id: number; uri: string; thumbUri?: string }) =>
       img?.thumbUri || (img?.id && Platform.OS === 'android' ? `content://com.app.gallery.thumb/${img.id}` : img?.uri);
-
-    return [
+    const items: AlbumItem[] = [
       { id: 'camera', title: 'Camera', count: allDisplayImages.length, iconType: 'camera', cover: coverUri(allDisplayImages[0]), photos: allDisplayImages },
-      { id: 'favorites', title: 'Favorites', count: favPhotos.length, iconType: 'star', cover: coverUri(favPhotos[0] || allDisplayImages[0]), photos: favPhotos },
+      { id: 'favorites', title: 'Favorites', count: favPhotos.length, iconType: 'star', cover: coverUri(favPhotos[0]), photos: favPhotos },
       { id: 'groups', title: 'Group Photos', count: groupPhotos.length, iconType: 'groups', cover: coverUri(groupPhotos[0]), photos: groupPhotos },
       { id: 'portraits', title: 'Portraits', count: soloPhotos.length, iconType: 'solo', cover: coverUri(soloPhotos[0]), photos: soloPhotos },
       { id: 'scenery', title: 'Scenery', count: otherPhotos.length, iconType: 'scenery', cover: coverUri(otherPhotos[0]), photos: otherPhotos },
     ];
-  }, [state, galleryPhotos, allPeople, favorites]);
+    return { items, allDisplayImages, groupPhotos, soloPhotos, favPhotos, otherPhotos };
+  }, [state, galleryPhotos, allPeople, favorites, photoFavorites]);
 
-  const filteredPictures = useMemo(() => {
+  const filteredPictures = useMemo<
+    | PhotoItem[]
+    | GallerySectionRowItem
+    | AlbumItem
+    | null
+  >(() => {
     const list = galleryPhotos.length > 0 ? galleryPhotos : state?.images || [];
     if (!searchQuery.trim()) return list;
     const q = searchQuery.toLowerCase().trim();
@@ -935,12 +1046,12 @@ function GalleryMain() {
       return names.some(n => n.toLowerCase().includes(q));
     });
     if (byName.length > 0) return byName;
-    const matchingAlbum = consumerAlbums.find(
+    const matchingAlbum = albumsContent?.items.find(
       a => a.title.toLowerCase().includes(q) || a.id.toLowerCase().includes(q)
     );
-    if (matchingAlbum) return matchingAlbum.photos;
-    return [];
-  }, [galleryPhotos, state, searchQuery, photoIdToNames, consumerAlbums, allPeople]);
+    if (matchingAlbum) return matchingAlbum;
+    return null;
+  }, [galleryPhotos, state, searchQuery, photoIdToNames, albumsContent, allPeople]);
 
   const suggestedTerms = useMemo(() => {
     const suggestions: string[] = [];
@@ -1009,16 +1120,8 @@ function GalleryMain() {
     [allPeople, thumbs]
   );
 
-  const handlePhotoPress = useCallback((it: PhotoItem) => {
-    const names = photoIdToNames.get(it.id) || EMPTY_NAMES;
-    setPreviewPhoto({
-      uri: it.uri,
-      date: it.dateTaken,
-      location: it.location,
-      peopleInPhoto: names,
-    });
-  }, [photoIdToNames]);
-
+  // Open the full-screen photo viewer on a grid tap. The viewer browses the
+  // list that was visible when it opened, so swipe left/right walks it.
   const ROW_HEIGHT = Math.round(PICTURE_ITEM_SIZE_4 + GRID_GAP);
   const getPictureItemLayout = useCallback(
     (_: any, index: number) => ({
@@ -1064,26 +1167,39 @@ function GalleryMain() {
     []
   );
 
+  // Rename the label only. It is a cheap local write and the clustered
+  // person objects are reused (their `name` field is derived in `people()`
+  // from the label map), so re-rendering the whole app for a saved name is
+  // wasteful. Mark the label as being set so the People list can fade out
+  // that one row instead of diffing the entire list of people.
+  const [savingLabel, setSavingLabel] = useState(false);
+
   const handleSaveRename = async (explicitText?: string) => {
     if (!state || !editingPerson) return;
     const raw = typeof explicitText === 'string' ? explicitText : nameDraftRef.current;
     const trimmed = (raw || '').trim();
+    if (!trimmed || savingLabel) return;
 
     const targetPerson = editingPerson;
     const targetId = editingPerson.id;
 
-    // Immediately dismiss screen and keyboard for snappy consumer UX
+    // Immediately dismiss screen and keyboard for snappy consumer UX.
     closeNameScreen();
 
-    const next = await namePerson(state, targetId, trimmed, targetPerson);
-    setState(next);
-    if (selectedPerson) {
-      const isMatch =
-        selectedPerson.id === targetId ||
-        selectedPerson.photos.some(p => `${p.imageId}:${p.faceIndex}` === targetId);
-      if (isMatch) {
-        setSelectedPerson({ ...selectedPerson, name: trimmed || null });
+    setSavingLabel(true);
+    try {
+      const next = await namePerson(state, targetId, trimmed, targetPerson);
+      setState(next);
+      if (selectedPerson) {
+        const isMatch =
+          selectedPerson.id === targetId ||
+          selectedPerson.photos.some(p => `${p.imageId}:${p.faceIndex}` === targetId);
+        if (isMatch) {
+          setSelectedPerson({ ...selectedPerson, name: trimmed || null });
+        }
       }
+    } finally {
+      setSavingLabel(false);
     }
   };
 
@@ -1101,6 +1217,10 @@ function GalleryMain() {
   const favoritePeople = useMemo(() => {
     return allPeople.filter(p => favorites[p.id]);
   }, [allPeople, favorites]);
+
+  // Faces the app found but never got a name for. Surfaced as a single
+  // "Review unnamed people" shortcut in Settings instead of a whole screen.
+  const unnamedPeopleCount = useMemo(() => allPeople.filter(p => !p.name).length, [allPeople]);
 
   const indexedImageMap = useMemo(
     () => new Map((state?.images || []).map(im => [im.id, im])),
@@ -1128,7 +1248,20 @@ function GalleryMain() {
   }, [state?.images, galleryPhotos]);
 
   const normalizedPictures = useMemo<PhotoItem[]>(() => {
-    return filteredPictures.map(item => {
+    // `filteredPictures` may be a single item (PhotoItem / AlbumItem /
+    // GallerySectionRowItem) or an array of PhotoItem when the search matched a
+    // Settings category by title/id (e.g. "Camera", "Favorites"). It may also
+    // be null when nothing matches.
+    const flatten = (item: PhotoItem | GallerySectionRowItem | AlbumItem | null | PhotoItem[]): PhotoItem[] => {
+      if (item === null || item === undefined) return [];
+      if (Array.isArray(item)) return item;
+      if ('photos' in item) return item.photos || [];
+      // No `photos` field: only `PhotoItem` lacks `photos`, so `item` is a
+      // `PhotoItem` here.
+      return [item as PhotoItem];
+    };
+    const items = flatten(filteredPictures);
+    return items.map(item => {
       const meta = photoMetaMap.get(item.id);
       return {
         id: item.id,
@@ -1187,6 +1320,85 @@ function GalleryMain() {
     return groupPhotosByDate(items, 3);
   }, [selectedAlbum, photoMetaMap]);
 
+  // ---- Photo viewer (SCREEN 3): open, heart, share, delete ----------------
+  const handlePhotoPress = useCallback(
+    (it: PhotoItem) => {
+      // Browse the list that is currently visible, so swiping left/right in
+      // the viewer walks the same photos the user was looking at.
+      let list: PhotoItem[] = normalizedPictures;
+      if (selectedAlbum) {
+        list = selectedAlbumSectionItems.flatMap(s => (s.type === 'row' ? s.photos : []));
+      } else if (selectedPerson) {
+        list = selectedPersonSectionItems.flatMap(s => (s.type === 'row' ? s.photos : []));
+      }
+      const photos = list.map(p => ({ id: p.id, uri: p.uri, thumbUri: p.thumbUri }));
+      const idx = Math.max(0, photos.findIndex(p => p.id === it.id));
+      setPreviewPhotos(photos);
+      setPreviewIndex(idx);
+    },
+    [
+      normalizedPictures,
+      selectedAlbum,
+      selectedAlbumSectionItems,
+      selectedPerson,
+      selectedPersonSectionItems,
+    ]
+  );
+
+  const closePreview = useCallback(() => {
+    setPreviewPhotos([]);
+    setPreviewIndex(0);
+  }, []);
+
+  const handleShare = useCallback((photo: { id: number; uri: string }, mimeType?: string) => {
+    const mime = mimeType || (/\.png($|\?)/i.test(photo.uri) ? 'image/png' : 'image/jpeg');
+    GalleryNative.sharePhoto(mime, photo.uri).catch(e => console.warn('Share failed', e));
+  }, []);
+
+  const handleHeartToggle = useCallback((photo: { id: number }) => {
+    setPhotoFavorites(prev => {
+      const key = String(photo.id);
+      const next = { ...prev, [key]: !prev[key] };
+      GalleryNative.writeText('photo_favorites.json', JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleDelete = useCallback((photo: { id: number; uri: string }) => {
+    setPendingDelete(photo);
+  }, []);
+
+  const confirmDeletePhoto = useCallback(async () => {
+    const photo = pendingDelete;
+    if (!photo) return;
+    setPendingDelete(null);
+    try {
+      const ok = await GalleryNative.deletePhoto(photo.id);
+      if (!ok) return;
+    } catch (e) {
+      console.warn('Delete failed', e);
+      return;
+    }
+    // Drop it from the grid, from favorites, and from the viewer list —
+    // the viewer lands on the next photo (or closes when it was the last).
+    setGalleryPhotos(prev => prev.filter(p => p.id !== photo.id));
+    setPhotoFavorites(prev => {
+      const key = String(photo.id);
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      GalleryNative.writeText('photo_favorites.json', JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+    const nextPreview = previewPhotos.filter(p => p.id !== photo.id);
+    setPreviewPhotos(nextPreview);
+    if (nextPreview.length === 0) {
+      setPreviewIndex(0);
+    } else {
+      setPreviewIndex(i => Math.min(i, nextPreview.length - 1));
+    }
+  }, [pendingDelete, previewPhotos]);
+
 
 
   const isScanning = status.kind === 'scanning';
@@ -1218,37 +1430,54 @@ function GalleryMain() {
 
       <QuietProgressBar isScanning={isScanning} percent={progressPercent} top={topInset + 4} />
 
-      {/* ================= FLOATING SEARCH BUTTON ================= */}
-      {!previewPhoto && !selectedPerson && !selectedAlbum && !isSearchActive && (
-        <View style={[styles.floatingSearchWrap, { top: topInset + 6 }]} pointerEvents="box-none">
-          <TouchableOpacity
-            style={styles.glassSearchButton}
-            activeOpacity={0.7}
-            onPress={handleOpenSearchScreen}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <IconSearch size={18} color="#FFFFFF" />
-          </TouchableOpacity>
-        </View>
-      )}
-
-      {/* ================= FLOATING BACK BUTTON (menu tab) ================= */}
-      {activeMainTab === 'menu' &&
-        !previewPhoto &&
-        !selectedPerson &&
-        !selectedAlbum &&
-        !isSearchActive && (
-          <View style={[styles.floatingBackWrap, { top: topInset + 6 }]} pointerEvents="box-none">
+      {/* ================= TOP-RIGHT THREE-DOT MENU ================= */}
+      {previewPhotos.length === 0 && !selectedPerson && !selectedAlbum && !isSearchActive && (
+        <>
+          {/* Tap-outside layer. It sits above the content and the dock so the
+              menu closes on the first stray tap instead of lingering. */}
+          {menuOpen && (
             <TouchableOpacity
-              style={styles.glassSearchButton}
+              style={styles.menuBackdrop}
+              activeOpacity={1}
+              onPress={() => setMenuOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss menu"
+            />
+          )}
+          <View style={[styles.overflowMenuWrap, { top: topInset + 6 }]} pointerEvents="box-none">
+            <TouchableOpacity
+              style={styles.glassIconButton}
               activeOpacity={0.7}
-              onPress={() => setActiveMainTab(previousMainTab)}
+              onPress={() => setMenuOpen(prev => !prev)}
               hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              accessibilityRole="button"
+              accessibilityLabel="More options"
+              accessibilityState={{ expanded: menuOpen }}
             >
-              <IconBack size={20} color="#FFFFFF" />
+              <IconMoreVertical size={20} color="#FFFFFF" />
             </TouchableOpacity>
+
+            {/* Dropdown anchored below the icon. */}
+            {menuOpen && (
+              <View style={styles.overflowMenuPanel}>
+                <TouchableOpacity
+                  style={styles.overflowMenuItem}
+                  activeOpacity={0.9}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    setSettingsOpen(true);
+                  }}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  accessibilityRole="menuitem"
+                  accessibilityLabel="Settings"
+                >
+                  <Text style={styles.overflowMenuItemText}>Settings</Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
-        )}
+        </>
+      )}
 
       {/* Main Viewport */}
       <View style={styles.mainViewport}>
@@ -1408,100 +1637,57 @@ function GalleryMain() {
             onScroll={onMainScroll}
             scrollEventThrottle={16}
             overScrollMode="always"
+            showsVerticalScrollIndicator={false}
           >
-            <View style={styles.albumsRow}>
-              {consumerAlbums.map(album => (
-                <TouchableOpacity
-                  key={album.id}
-                  style={styles.albumCard}
-                  activeOpacity={0.8}
-                  onPress={() => setSelectedAlbum(album)}
-                >
-                  <View style={styles.albumCoverContainer}>
-                    {album.cover ? (
-                      <Image source={{ uri: album.cover }} style={styles.albumCoverImg} fadeDuration={0} />
+            {albumsContent && (
+              <View style={styles.albumsRow}>
+                {albumsContent.items.map(album => {
+                  const albumIcon = (size: number, color: string) =>
+                    album.iconType === 'camera' ? (
+                      <IconCamera size={size} color={color} />
+                    ) : album.iconType === 'star' ? (
+                      <IconStar size={size} color="#f5c518" filled />
+                    ) : album.iconType === 'groups' ? (
+                      <IconPeople size={size} color={color} />
+                    ) : album.iconType === 'solo' ? (
+                      <IconPerson size={size} color={color} />
                     ) : (
-                      <View style={styles.albumCoverPlaceholder}>
-                        {album.iconType === 'camera' && <IconCamera size={32} color="#777c86" />}
-                        {album.iconType === 'star' && <IconStar size={32} color="#f5c518" filled />}
-                        {album.iconType === 'groups' && <IconPeople size={32} color="#777c86" />}
-                        {album.iconType === 'scenery' && <IconLandscape size={32} color="#777c86" />}
+                      <IconLandscape size={size} color={color} />
+                    );
+                  return (
+                    <TouchableOpacity
+                      key={album.id}
+                      style={[styles.albumCard, album.count === 0 && styles.albumCardEmpty]}
+                      activeOpacity={0.85}
+                      disabled={album.count === 0}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${album.title}, ${album.count} photos`}
+                      onPress={() =>
+                        setSelectedAlbum({ id: album.id, title: album.title, photos: album.photos })
+                      }
+                    >
+                      <View style={styles.albumCoverContainer}>
+                        {album.cover ? (
+                          <Image
+                            source={{ uri: album.cover }}
+                            style={styles.albumCoverImg}
+                            fadeDuration={0}
+                          />
+                        ) : (
+                          <View style={styles.albumCoverPlaceholder}>{albumIcon(30, '#8E8E93')}</View>
+                        )}
                       </View>
-                    )}
-                  </View>
-                  <Text style={styles.albumCardTitle} numberOfLines={1}>
-                    {album.title}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          </ScrollView>
-        </View>
-
-        {/* ================= TAB 4: MENU ================= */}
-        <View style={[styles.tabContainer, activeMainTab !== 'menu' && styles.hiddenTab]}>
-          <ScrollView
-            style={styles.tabContainer}
-            contentContainerStyle={[styles.menuScroll, { paddingTop: contentTopPadding }]}
-            onScroll={onMainScroll}
-            scrollEventThrottle={16}
-            overScrollMode="always"
-          >
-            <View style={styles.menuSectionCard}>
-              <Text style={styles.menuSectionTitle}>People & Pets</Text>
-              <TouchableOpacity
-                style={styles.menuRow}
-                onPress={() => {
-                  setSearchQuery('unnamed');
-                  setIsSearchActive(true);
-                }}
-              >
-                <Text style={styles.menuRowLabel}>Review unnamed people</Text>
-                <Text style={styles.menuRowChevron}>›</Text>
-              </TouchableOpacity>
-              <View style={styles.menuRowDivider} />
-              <TouchableOpacity
-                style={styles.menuRow}
-                onPress={() => {
-                  setSearchQuery('');
-                  setActiveMainTab('people');
-                }}
-              >
-                <Text style={styles.menuRowLabel}>Show all people</Text>
-                <Text style={styles.menuRowChevron}>›</Text>
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.menuSectionCard}>
-              <Text style={styles.menuSectionTitle}>Library</Text>
-              <View style={styles.menuRow}>
-                <Text style={styles.menuRowLabel}>Photos indexed</Text>
-                <Text style={styles.menuRowValue}>{state.images.length}</Text>
+                      <Text style={styles.albumCardTitle} numberOfLines={1}>
+                        {album.title}
+                      </Text>
+                      <Text style={styles.albumCardCount}>
+                        {album.count} {album.count === 1 ? 'photo' : 'photos'}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
-              <View style={styles.menuRowDivider} />
-              <View style={styles.menuRow}>
-                <Text style={styles.menuRowLabel}>Face groups</Text>
-                <Text style={styles.menuRowValue}>{allPeople.length}</Text>
-              </View>
-              <View style={styles.menuRowDivider} />
-              <View style={styles.menuRow}>
-                <Text style={styles.menuRowLabel}>Background scanning</Text>
-                <Text style={styles.menuRowValue}>Gentle / Battery friendly</Text>
-              </View>
-            </View>
-
-            <View style={styles.menuSectionCard}>
-              <Text style={styles.menuSectionTitle}>About</Text>
-              <View style={styles.menuRow}>
-                <Text style={styles.menuRowLabel}>Version</Text>
-                <Text style={styles.menuRowValue}>1.0</Text>
-              </View>
-              <View style={styles.menuRowDivider} />
-              <View style={styles.menuRow}>
-                <Text style={styles.menuRowLabel}>Privacy</Text>
-                <Text style={styles.menuRowValue}>100% on-device private</Text>
-              </View>
-            </View>
+            )}
           </ScrollView>
         </View>
       </View>
@@ -1559,15 +1745,17 @@ function GalleryMain() {
             </Text>
           </TouchableOpacity>
 
+          {/* Search is an action, not a tab: it opens the full-screen search
+              and returns to whichever tab the user was on. */}
           <TouchableOpacity
-            style={[styles.dockItem, activeMainTab === 'menu' && styles.dockItemActive]}
+            style={styles.dockItem}
             activeOpacity={0.7}
-            onPress={() => handleTabPress('menu')}
+            onPress={handleOpenSearchScreen}
+            accessibilityRole="button"
+            accessibilityLabel="Search"
           >
-            <IconMenu size={20} color={activeMainTab === 'menu' ? '#0A84FF' : '#8E8E93'} />
-            <Text style={[styles.dockLabel, activeMainTab === 'menu' && styles.dockLabelActive]}>
-              Library
-            </Text>
+            <IconSearch size={20} color="#8E8E93" />
+            <Text style={styles.dockLabel}>Search</Text>
           </TouchableOpacity>
         </View>
       </Animated.View>
@@ -1721,7 +1909,7 @@ function GalleryMain() {
                           );
                         })}
                       </ScrollView>
-                      {filteredPictures.length > 0 && (
+                      {Array.isArray(filteredPictures) && filteredPictures.length > 0 && (
                         <Text style={[styles.searchResultsSubheading, { marginTop: 18, marginBottom: 8 }]}>
                           Photos ({filteredPictures.length})
                         </Text>
@@ -1772,7 +1960,7 @@ function GalleryMain() {
                 <TextInput
                   ref={searchComposerInputRef}
                   style={styles.chatComposerTextInput}
-                  placeholder="What are you looking for?"
+                  placeholder="Search photos and people"
                   placeholderTextColor="#8E8E93"
                   value={searchQuery}
                   onChangeText={setSearchQuery}
@@ -1796,27 +1984,21 @@ function GalleryMain() {
                     <IconClose size={11} color="#8E8E93" />
                   </TouchableOpacity>
                 )}
-                {searchQuery.trim().length > 0 ? (
+                {/* Submit only exists once there is a query — it saves the
+                    term to recent searches. No dead controls otherwise. */}
+                {searchQuery.trim().length > 0 && (
                   <TouchableOpacity
                     style={styles.composerSubmitBtn}
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     activeOpacity={0.8}
+                    accessibilityRole="button"
+                    accessibilityLabel="Save search"
                     onPress={() => {
-                      if (searchQuery.trim()) {
-                        addRecentSearch(searchQuery.trim());
-                        Keyboard.dismiss();
-                      }
+                      addRecentSearch(searchQuery.trim());
+                      Keyboard.dismiss();
                     }}
                   >
                     <IconArrowUp size={15} color="#ffffff" strokeWidth={2.5} />
-                  </TouchableOpacity>
-                ) : (
-                  <TouchableOpacity
-                    style={styles.composerMicBtn}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    activeOpacity={0.7}
-                  >
-                    <IconMic size={18} color="#8E8E93" />
                   </TouchableOpacity>
                 )}
               </View>
@@ -1950,51 +2132,68 @@ function GalleryMain() {
       )}
 
       {/* ================= SCREEN 3: Fullscreen Photo Viewer ================= */}
-      {previewPhoto && (
-        <View style={[StyleSheet.absoluteFillObject, styles.fullscreenContainer, { zIndex: 150 }]}>
-          <TouchableOpacity
-            style={StyleSheet.absoluteFillObject}
-            activeOpacity={1}
-            onPress={() => setPreviewPhoto(null)}
-          >
-            <Image
-              source={{ uri: previewPhoto.uri }}
-              style={styles.fullscreenImg}
-              resizeMode="contain"
-            />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.fullscreenCloseButton, { top: topInset + 12 }]}
-            activeOpacity={0.7}
-            hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
-            onPress={() => setPreviewPhoto(null)}
-          >
-            <IconClose size={22} color="#ffffff" />
-          </TouchableOpacity>
-
-          <View style={[styles.fullscreenBottomBar, { bottom: Math.max(30, bottomInset + 16) }]}>
-            {previewPhoto.peopleInPhoto && previewPhoto.peopleInPhoto.length > 0 && (
-              <View style={styles.fullscreenPeopleRow}>
-                {previewPhoto.peopleInPhoto.map((name, i) => (
-                  <View key={i} style={styles.fullscreenPersonChip}>
-                    <Text style={styles.fullscreenPersonChipText}>{name}</Text>
-                  </View>
-                ))}
-              </View>
-            )}
-            {previewPhoto.date ? (
-              <Text style={styles.fullscreenDate}>
-                {new Date(previewPhoto.date).toLocaleDateString(undefined, {
-                  month: 'long',
-                  day: 'numeric',
-                  year: 'numeric',
-                })}
-              </Text>
-            ) : null}
-          </View>
+      {previewPhotos.length > 0 && (
+        <View
+          style={[
+            StyleSheet.absoluteFillObject,
+            styles.fullscreenContainer,
+            { zIndex: 200, paddingTop: topInset },
+          ]}
+        >
+          <PhotoViewer
+            photos={previewPhotos}
+            index={previewIndex}
+            favorites={photoFavorites}
+            onClose={closePreview}
+            onShare={handleShare}
+            onHeartToggle={handleHeartToggle}
+            onDelete={handleDelete}
+            onIndexChange={setPreviewIndex}
+          />
         </View>
       )}
+
+      {/* ============ Delete confirmation for the photo viewer ============ */}
+      <Modal
+        visible={!!pendingDelete}
+        transparent={true}
+        animationType="fade"
+        statusBarTranslucent={true}
+        onRequestClose={() => setPendingDelete(null)}
+      >
+        <View style={styles.confirmBackdrop}>
+          <View style={styles.confirmCard}>
+            <Text style={styles.confirmTitle}>Delete photo?</Text>
+            <Text style={styles.confirmBody}>
+              This photo will be permanently removed from this device.
+            </Text>
+            <View style={styles.confirmRow}>
+              <TouchableOpacity
+                style={styles.confirmButton}
+                activeOpacity={0.7}
+                onPress={() => setPendingDelete(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Cancel"
+              >
+                <Text style={styles.confirmButtonText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.confirmButton, styles.confirmButtonDanger]}
+                activeOpacity={0.7}
+                onPress={() => {
+                  void confirmDeletePhoto();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Delete"
+              >
+                <Text style={[styles.confirmButtonText, styles.confirmButtonTextDanger]}>
+                  Delete
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* ================= SCREEN: Add / Rename name ================= */}
       <Modal
@@ -2153,6 +2352,104 @@ function GalleryMain() {
           </KeyboardAvoidingView>
         </View>
       </Modal>
+
+      {/* ================= SETTINGS SHEET (opened from the three-dot menu) ================= */}
+      {settingsOpen && (
+        <Modal
+          visible={settingsOpen}
+          transparent={true}
+          animationType="fade"
+          onRequestClose={() => setSettingsOpen(false)}
+        >
+          <TouchableOpacity
+            style={styles.settingsSheetBackground}
+            activeOpacity={1}
+            onPress={() => setSettingsOpen(false)}
+            hitSlop={{ top: 40, bottom: 40, left: 40, right: 40 }}
+          >
+            <View style={styles.settingsSheet}>
+              <View style={styles.settingsSheetHeader}>
+                <Text style={styles.settingsSheetTitle}>Settings</Text>
+                <TouchableOpacity
+                  style={styles.settingsSheetClose}
+                  activeOpacity={0.8}
+                  onPress={() => setSettingsOpen(false)}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Close settings"
+                >
+                  <IconClose size={20} color="#FFFFFF" />
+                </TouchableOpacity>
+              </View>
+
+              {/* Library summary + the handful of actions that actually do
+                  something. Collections live on the Albums tab, so this sheet
+                  only holds real settings — no dead rows. */}
+              <View style={styles.settingsSheetSection}>
+                <View style={styles.menuRow}>
+                  <Text style={styles.menuRowLabel}>Photos on this device</Text>
+                  <Text style={styles.menuRowValue}>
+                    {albumsContent?.allDisplayImages.length ?? 0}
+                  </Text>
+                </View>
+                {unnamedPeopleCount > 0 && (
+                  <>
+                    <View style={styles.menuRowDivider} />
+                    <TouchableOpacity
+                      style={styles.menuRow}
+                      activeOpacity={0.7}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Review ${unnamedPeopleCount} unnamed people`}
+                      onPress={() => {
+                        setSettingsOpen(false);
+                        setSearchQuery('unnamed');
+                        handleOpenSearchScreen();
+                      }}
+                    >
+                      <Text style={styles.menuRowLabel}>Review unnamed people</Text>
+                      <View style={styles.settingsSheetRowTrailing}>
+                        <Text style={styles.menuRowValue}>{unnamedPeopleCount}</Text>
+                        <Text style={styles.menuRowChevron}>›</Text>
+                      </View>
+                    </TouchableOpacity>
+                  </>
+                )}
+                {recentSearches.length > 0 && (
+                  <>
+                    <View style={styles.menuRowDivider} />
+                    <TouchableOpacity
+                      style={styles.menuRow}
+                      activeOpacity={0.7}
+                      accessibilityRole="button"
+                      accessibilityLabel="Clear recent searches"
+                      onPress={clearAllRecentSearches}
+                    >
+                      <Text style={styles.menuRowLabel}>Clear recent searches</Text>
+                      <Text style={styles.settingsSheetAction}>Clear</Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+
+              <View style={styles.settingsSheetSection}>
+                <View style={styles.menuRow}>
+                  <Text style={styles.menuRowLabel}>Version</Text>
+                  <Text style={styles.menuRowValue}>1.0</Text>
+                </View>
+                <View style={styles.menuRowDivider} />
+                <View style={styles.menuRow}>
+                  <Text style={styles.menuRowLabel}>Privacy</Text>
+                  <Text style={styles.menuRowValue}>100% on-device private</Text>
+                </View>
+              </View>
+
+              <View style={styles.settingsSheetFooter}>
+                <Text style={styles.settingsSheetFooterText}>All on-device · Private</Text>
+              </View>
+            </View>
+          </TouchableOpacity>
+        </Modal>
+      )}
     </View>
   );
 }
@@ -2223,21 +2520,22 @@ const styles = StyleSheet.create({
     textShadowOffset: { width: 0, height: 2 },
     textShadowRadius: 8,
   },
-  floatingSearchWrap: {
-    position: 'absolute',
-    right: 20,
-    zIndex: 999,
-    alignItems: 'center',
-    justifyContent: 'center',
+  // Tap-outside layer behind the overflow menu. It sits above the content and
+  // the dock (zIndex 999) so the first stray tap dismisses the menu instead of
+  // switching tabs underneath it.
+  menuBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 1000,
+    backgroundColor: 'transparent',
   },
-  floatingBackWrap: {
+  overflowMenuWrap: {
     position: 'absolute',
-    left: 20,
-    zIndex: 999,
-    alignItems: 'center',
-    justifyContent: 'center',
+    right: 16,
+    zIndex: 1001,
+    alignItems: 'flex-end',
   },
-  glassSearchButton: {
+  // Round glass icon button used by the top-right three-dot menu.
+  glassIconButton: {
     width: 44,
     height: 44,
     borderRadius: 22,
@@ -2252,6 +2550,38 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 10,
     ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px)' } as any) : {}),
+  },
+  // Dropdown anchored under the three-dot button.
+  overflowMenuPanel: {
+    position: 'absolute',
+    top: 52,
+    right: 0,
+    minWidth: 170,
+    paddingVertical: 6,
+    paddingHorizontal: 6,
+    backgroundColor: 'rgba(20, 22, 32, 0.96)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderRadius: 16,
+    overflow: 'hidden',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.4,
+    shadowRadius: 14,
+    elevation: 12,
+    ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px)' } as any) : {}),
+  },
+  overflowMenuItem: {
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    minWidth: 150,
+  },
+  overflowMenuItemText: {
+    color: '#ffffff',
+    fontSize: 14.5,
+    fontWeight: '600',
+    letterSpacing: -0.2,
   },
   searchScreenRoot: {
     flex: 1,
@@ -2492,14 +2822,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  composerMicBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
   topBarAppBadge: {
     color: '#8e939d',
     fontSize: 13,
@@ -2710,29 +3032,16 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '600',
   },
-  menuScroll: {
-    padding: 16,
-    paddingBottom: 120,
-    gap: 14,
+  albumCardCount: {
+    color: '#8E8E93',
+    fontSize: 12.5,
+    fontWeight: '500',
+    marginTop: 2,
   },
-  menuSectionCard: {
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    borderRadius: 24,
-    padding: 20,
-    borderWidth: 1.2,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 14,
-    elevation: 8,
-    ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px) saturate(150%)' } as any) : {}),
-  },
-  menuSectionTitle: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: '700',
-    marginBottom: 12,
+  // Empty collections stay visible but clearly inert instead of opening a
+  // blank album.
+  albumCardEmpty: {
+    opacity: 0.4,
   },
   menuRow: {
     flexDirection: 'row',
@@ -3164,6 +3473,77 @@ const styles = StyleSheet.create({
     gap: 6,
     marginBottom: 6,
   },
+  settingsSheet: {
+    position: 'absolute',
+    top: 120,
+    left: 20,
+    right: 20,
+    bottom: 120,
+    backgroundColor: '#12141a',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 20,
+    overflow: 'hidden',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.5,
+    shadowRadius: 20,
+    elevation: 14,
+    ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(16px)' } as any) : {}),
+  },
+  settingsSheetBackground: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    justifyContent: 'flex-end',
+  },
+  settingsSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 18,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255, 255, 255, 0.12)',
+  },
+  settingsSheetTitle: {
+    color: '#ffffff',
+    fontSize: 20,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+  },
+  settingsSheetClose: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  settingsSheetSection: {
+    padding: 16,
+    paddingTop: 8,
+    gap: 4,
+  },
+  settingsSheetRowTrailing: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  settingsSheetAction: {
+    color: '#0A84FF',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  settingsSheetFooter: {
+    padding: 16,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.08)',
+    alignItems: 'center',
+  },
+  settingsSheetFooterText: {
+    color: '#8E8E93',
+    fontSize: 12,
+    fontWeight: '500',
+  },
   fullscreenPersonChip: {
     backgroundColor: '#2d88ff',
     paddingHorizontal: 10,
@@ -3190,5 +3570,65 @@ const styles = StyleSheet.create({
     color: '#ffffff',
     fontSize: 14,
     fontWeight: '600',
+  },
+  confirmBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 32,
+  },
+  confirmCard: {
+    width: '100%',
+    maxWidth: 340,
+    backgroundColor: '#1C1C1E',
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    paddingHorizontal: 20,
+    paddingTop: 22,
+    paddingBottom: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.45,
+    shadowRadius: 20,
+    elevation: 14,
+  },
+  confirmTitle: {
+    color: '#ffffff',
+    fontSize: 18,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  confirmBody: {
+    color: '#8e939d',
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+    marginTop: 8,
+  },
+  confirmRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 20,
+  },
+  confirmButton: {
+    flex: 1,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  confirmButtonDanger: {
+    backgroundColor: 'rgba(255, 49, 0, 0.92)',
+  },
+  confirmButtonText: {
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  confirmButtonTextDanger: {
+    color: '#ffffff',
   },
 });

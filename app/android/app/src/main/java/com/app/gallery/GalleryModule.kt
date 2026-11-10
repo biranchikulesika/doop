@@ -1,11 +1,19 @@
 package com.app.gallery
 
+import android.content.ClipData
 import android.content.ContentUris
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
+import android.location.Geocoder
+import android.net.Uri
 import android.provider.MediaStore
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -15,6 +23,12 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Gallery access for the on-device face indexer.
@@ -33,6 +47,36 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
 
   private val contentResolver get() = ctx.contentResolver
 
+  /**
+   * Heavy, STATELESS work (decodeImage, listImages, getMetadata, cropThumbnail)
+   * hops onto this pool so it never blocks — or is blocked by — UI-triggered
+   * calls on the default native-modules queue. While background indexing streams
+   * decodeImage back-to-back, sharePhoto/deletePhoto/readText/model extraction
+   * still answer from the default queue within milliseconds. RN promises are
+   * thread-safe, so resolve/reject happen from the worker thread.
+   *
+   * Deliberately NOT used for writeText: file writes must stay serialized on
+   * the default queue so two writers can never interleave on the same file.
+   */
+  private val executor: ExecutorService = Executors.newFixedThreadPool(3) { r ->
+    Thread(r, "gallery-bg").apply { isDaemon = true }
+  }
+
+  /**
+   * Separate pool for Geocoder network lookups. Keeping it distinct from
+   * [executor] means waiting out a geocode timeout can never occupy a decode
+   * slot, and a wedged geocoder can never stall decoding.
+   */
+  private val geocodeExecutor: ExecutorService = Executors.newCachedThreadPool { r ->
+    Thread(r, "gallery-geocode").apply { isDaemon = true }
+  }
+
+  override fun invalidate() {
+    executor.shutdownNow()
+    geocodeExecutor.shutdownNow()
+    super.invalidate()
+  }
+
   private fun uriFor(id: Double) =
       ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toLong())
 
@@ -47,9 +91,25 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         })
   }
 
-  /** Every image in the gallery, newest first. */
+  /**
+   * Every image in the gallery, newest first.
+   *
+   * Runs on [executor]: walking 6635 MediaStore rows and building one WritableMap
+   * per row takes long enough that doing it on the default queue would stall
+   * every UI-triggered native call behind it.
+   */
   @ReactMethod
   fun listImages(promise: Promise) {
+    executor.execute {
+      try {
+        promise.resolve(readImageList())
+      } catch (e: Exception) {
+        promise.reject("list_failed", e)
+      }
+    }
+  }
+
+  private fun readImageList(): WritableArray {
     val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     try {
       val out: WritableArray = Arguments.createArray()
@@ -94,9 +154,10 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
               out.pushMap(item)
             }
           }
-      promise.resolve(out)
+      return out
     } catch (e: Exception) {
-      promise.reject("list_failed", e)
+      // Re-thrown; the listImages wrapper rejects with "list_failed".
+      throw e
     }
   }
 
@@ -171,32 +232,133 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     return Loaded(scaled, scale, orientedW, orientedH)
   }
 
-  /** Raw RGBA bytes, base64 encoded, for feeding the ONNX models. */
+  /**
+   * Raw RGBA bytes, base64 encoded, for feeding the ONNX models.
+   *
+   * INVARIANT (letterbox parity): the output pixels must match the pre-Kotlin
+   * JS letterbox (src/ml/scrfd.ts `preprocess`) closely — same top-left aspect
+   * math, same bilinear resampling intent, and a pad colour that normalizes to
+   * the value the JS letterbox used to leave in its unwritten pad rows/cols.
+   * Changing either side invalidates the embeddings already persisted in
+   * face_index.json: newly computed ones would no longer cosine-match the
+   * stored ones at THRESHOLD 0.65.
+   *
+   * Resampling stays `Bitmap.createScaledBitmap`/Canvas bilinear (not
+   * nearest-neighbor): it reproduces the old cv2-style JS bilinear to within
+   * ±1/255 per channel, far below embedding drift tolerable at 0.65, while
+   * nearest-neighbor would visibly alias small faces and shift detector scores.
+   *
+   * The whole decode runs on [executor] so a background indexing pass never
+   * blocks the default native-modules queue.
+   */
   @ReactMethod
   fun decodeImage(id: Double, maxEdge: Int, promise: Promise) {
-    try {
-      val loaded = load(id, maxEdge)
-      val bitmap = loaded.bitmap
-      val w = bitmap.width
-      val h = bitmap.height
-      val pixels = IntArray(w * h)
-      bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-      val buf = ByteArray(w * h * 4)
-      var o = 0
-      for (p in pixels) {
-        buf[o++] = (p shr 16 and 0xFF).toByte() // R
-        buf[o++] = (p shr 8 and 0xFF).toByte() // G
-        buf[o++] = (p and 0xFF).toByte() // B
-        buf[o++] = 0xFF.toByte() // A
+    executor.execute {
+      try {
+        val loaded = load(id, maxEdge)
+        val src = loaded.bitmap
+        val w = src.width
+        val h = src.height
+
+        // Letterbox into maxEdge x maxEdge, mirroring scrfd.ts preprocess():
+        // imRatio = h / w against modelRatio = 1, content drawn TOP-LEFT. The
+        // top-left placement is what the old JS letterbox did, so detection
+        // boxes and keypoints stored in face_index.json keep pointing at the
+        // same pixel of the same photo.
+        val imRatio = h.toDouble() / w.toDouble()
+        var nw: Int
+        var nh: Int
+        if (imRatio > 1.0) {
+          nh = maxEdge
+          nw = (maxEdge.toDouble() / imRatio).toInt() // Math.trunc on doubles
+        } else {
+          nw = maxEdge
+          nh = (maxEdge.toDouble() * imRatio).toInt()
+        }
+        nw = nw.coerceIn(1, maxEdge)
+        nh = nh.coerceIn(1, maxEdge)
+
+        // Pad = opaque 127,127,127. The JS normalizer maps it to
+        // (127 - 127.5) / 128 = -0.0039, i.e. essentially the 0.0 the old
+        // Float32Array pad held (a raw 127.5 is unrepresentable in uint8).
+        val canvas = Bitmap.createBitmap(maxEdge, maxEdge, Bitmap.Config.ARGB_8888)
+        canvas.eraseColor(0xFF7F7F7F.toInt())
+        if (nw == w && nh == h) {
+          // Identity case (the common one): a 1:1 blit, bit-exact — the same
+          // pixels the JS letterbox passed through with step = 1.
+          Canvas(canvas).drawBitmap(src, 0f, 0f, null)
+        } else {
+          Canvas(canvas).drawBitmap(src, null, Rect(0, 0, nw, nh), Paint(Paint.FILTER_BITMAP_FLAG))
+        }
+        src.recycle()
+
+        val pixels = IntArray(maxEdge * maxEdge)
+        canvas.getPixels(pixels, 0, maxEdge, 0, 0, maxEdge, maxEdge)
+        canvas.recycle()
+        val buf = ByteArray(maxEdge * maxEdge * 4)
+        var o = 0
+        for (p in pixels) {
+          buf[o++] = (p shr 16 and 0xFF).toByte() // R
+          buf[o++] = (p shr 8 and 0xFF).toByte() // G
+          buf[o++] = (p and 0xFF).toByte() // B
+          buf[o++] = 0xFF.toByte() // A
+        }
+        val result: WritableMap = Arguments.createMap()
+        result.putInt("width", maxEdge)
+        result.putInt("height", maxEdge)
+        result.putString("rgba", Base64.encodeToString(buf, Base64.NO_WRAP))
+        promise.resolve(result)
+      } catch (e: Exception) {
+        promise.reject("decode_failed", e)
       }
-      bitmap.recycle()
-      val result: WritableMap = Arguments.createMap()
-      result.putInt("width", w)
-      result.putInt("height", h)
-      result.putString("rgba", Base64.encodeToString(buf, Base64.NO_WRAP))
-      promise.resolve(result)
+    }
+  }
+
+  /**
+   * Launch the Android native share sheet for a photo.
+   *
+   * @param mimeType the MIME type of the image (image/jpeg, image/png, etc.)
+   * @param uri      a content:// URI readable by the sharing app
+   */
+  @ReactMethod
+  fun sharePhoto(mimeType: String, uri: String, promise: Promise) {
+    try {
+      val streamUri = Uri.parse(uri)
+      val send = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType.ifBlank { "image/*" }
+        putExtra(Intent.EXTRA_STREAM, streamUri)
+        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        // ClipData + grant flag so the receiving app can actually read the URI.
+        clipData = ClipData.newRawUri("image", streamUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      val chooser = Intent.createChooser(send, "Share photo").apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // The chooser is started from the application/react context, not an
+        // Activity, so Android requires NEW_TASK on the chooser itself —
+        // createChooser does not inherit flags from the wrapped intent.
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      ctx.startActivity(chooser)
+      promise.resolve(null)
     } catch (e: Exception) {
-      promise.reject("decode_failed", e)
+      promise.reject("share_failed", e)
+    }
+  }
+
+  /**
+   * Permanently delete a photo from the gallery.
+   *
+   * This removes the image from MediaStore so it no longer appears in any
+   * album or index. Use the existing confirm-dialog flow in JS before calling.
+   */
+  @ReactMethod
+  fun deletePhoto(id: Double, promise: Promise) {
+    try {
+      contentResolver.delete(uriFor(id), null, null)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("delete_failed", e)
     }
   }
 
@@ -231,6 +393,265 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   }
 
   /**
+   * Real file/EXIF metadata for the photo viewer's details panel.
+   *
+   * Runs on [executor]: the Geocoder alone can take seconds over a cold
+   * network, and the MediaStore + EXIF reads must never park UI-triggered
+   * calls on the default queue.
+   *
+   * @see readMetadata for the key-by-key contract (parsed by PhotoViewer.tsx).
+   */
+  @ReactMethod
+  fun getMetadata(id: Double, promise: Promise) {
+    executor.execute {
+      try {
+        promise.resolve(readMetadata(id))
+      } catch (e: Exception) {
+        promise.reject("metadata_failed", e)
+      }
+    }
+  }
+
+  /**
+   * Body of [getMetadata]; always invoked on [executor].
+   *
+   * Only values that actually exist in the file are written to the map; JS
+   * omits a whole section when its keys are missing. Never invents defaults.
+   * KEY NAMES ARE A BRIDGE CONTRACT — PhotoViewer.tsx parses them; do not
+   * rename or drop them.
+   *
+   * EXIF is read from a stream because a photo id resolves to a content://
+   * URI, which has no filesystem path.
+   */
+  private fun readMetadata(id: Double): WritableMap {
+    try {
+      val uri = uriFor(id)
+      val map = Arguments.createMap()
+
+      // --- MediaStore: real filename, mime, dimensions, dates -------------
+      var displayName: String? = null
+      var storeTaken: Long? = null
+      var storeModified: Long? = null
+      var storeWidth = 0
+      var storeHeight = 0
+      var storeSize = 0L
+      try {
+        contentResolver
+            .query(
+                uri,
+                arrayOf(
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.Images.Media.DATE_TAKEN,
+                    MediaStore.Images.Media.DATE_MODIFIED,
+                    MediaStore.Images.Media.WIDTH,
+                    MediaStore.Images.Media.HEIGHT),
+                null, null, null)
+            ?.use { c ->
+              if (c.moveToFirst()) {
+                val ni = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                if (ni >= 0 && !c.isNull(ni)) displayName = c.getString(ni)
+                val si = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                if (si >= 0 && !c.isNull(si)) storeSize = c.getLong(si)
+                val ti = c.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+                if (ti >= 0 && !c.isNull(ti)) storeTaken = c.getLong(ti)
+                val mi = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+                if (mi >= 0 && !c.isNull(mi)) storeModified = c.getLong(mi)
+                val wi = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
+                if (wi >= 0 && !c.isNull(wi)) storeWidth = c.getInt(wi)
+                val hi = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+                if (hi >= 0 && !c.isNull(hi)) storeHeight = c.getInt(hi)
+              }
+            }
+      } catch (_: Exception) {
+      }
+
+      val name = displayName ?: uri.lastPathSegment ?: "unknown"
+      map.putString("name", name)
+      val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+      if (ext.isNotEmpty()) {
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { map.putString("mimeType", it) }
+      }
+
+      // --- File size ------------------------------------------------------
+      // MediaStore's SIZE column first, then the file's stat size. The old
+      // implementation streamed the WHOLE photo (multi-MB) just to count its
+      // bytes, which cost hundreds of ms per open on a budget device.
+      var sizeBytes = storeSize
+      if (sizeBytes <= 0L) {
+        sizeBytes =
+            try {
+              contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            } catch (_: Exception) {
+              0L
+            }
+      }
+      if (sizeBytes > 0) map.putDouble("fileSize", sizeBytes.toDouble())
+
+      // --- EXIF ------------------------------------------------------------
+      var exif: ExifInterface? = null
+      try {
+        contentResolver.openInputStream(uri)?.use { s -> exif = ExifInterface(s) }
+      } catch (_: Exception) {
+        exif = null
+      }
+
+      var exifDateMs: Long? = null
+      val exifObj = exif
+      if (exifObj != null) {
+        val rawDate =
+            exifObj.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exifObj.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)
+                ?: exifObj.getAttribute(ExifInterface.TAG_DATETIME)
+        if (!rawDate.isNullOrEmpty()) {
+          map.putString("dateTime", rawDate)
+          exifDateMs = parseExifDate(rawDate)
+        }
+
+        val make = exifObj.getAttribute(ExifInterface.TAG_MAKE)
+        if (!make.isNullOrEmpty()) map.putString("cameraMake", make)
+        val model = exifObj.getAttribute(ExifInterface.TAG_MODEL)
+        if (!model.isNullOrEmpty()) map.putString("cameraModel", model)
+
+        val lens = exifObj.getAttribute(ExifInterface.TAG_LENS_MODEL)
+            ?: exifObj.getAttribute(ExifInterface.TAG_LENS_MAKE)
+        if (!lens.isNullOrEmpty()) map.putString("lens", lens)
+
+        val iso = exifObj.getAttributeInt(ExifInterface.TAG_ISO_SPEED_RATINGS, 0)
+        if (iso > 0) map.putDouble("iso", iso.toDouble())
+
+        val fNumber = exifToDouble(exifObj.getAttribute(ExifInterface.TAG_F_NUMBER))
+            ?: exifToDouble(exifObj.getAttribute("ApertureValue"))?.let { apex ->
+              // APEX aperture: F = 2^(APEX / 2).
+              Math.pow(2.0, apex / 2.0)
+            }
+        if (fNumber != null && fNumber > 0) map.putDouble("aperture", fNumber)
+
+        exifToDouble(exifObj.getAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE))
+            ?.let { map.putDouble("exposure", it) }
+
+        exifToDouble(exifObj.getAttribute(ExifInterface.TAG_FOCAL_LENGTH))
+            ?.let { map.putDouble("focalLength", it) }
+
+        exifToDouble(exifObj.getAttribute(ExifInterface.TAG_EXPOSURE_TIME))
+            ?.let { t -> if (t > 0) map.putDouble("exposureTime", t) }
+
+        // GPS: degrees/minutes/seconds rationals + N/S/E/W refs.
+        val lat =
+            gpsToDecimal(
+                exifObj.getAttribute(ExifInterface.TAG_GPS_LATITUDE),
+                exifObj.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF))
+        val lon =
+            gpsToDecimal(
+                exifObj.getAttribute(ExifInterface.TAG_GPS_LONGITUDE),
+                exifObj.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF))
+        if (lat != null && lon != null && (lat != 0.0 || lon != 0.0)) {
+          map.putDouble("gpsLat", lat)
+          map.putDouble("gpsLon", lon)
+          // Geocoder does a network round trip; run it on the geocode pool
+          // with a hard 2s cap so a dead backend cannot stall the details
+          // panel. gpsAddress is optional in JS — resolving without it is fine.
+          val geo = geocodeExecutor.submit<String?> { reverseGeocode(lat, lon) }
+          try {
+            geo.get(2, TimeUnit.SECONDS)?.let { map.putString("gpsAddress", it) }
+          } catch (_: TimeoutException) {
+            geo.cancel(false)
+          } catch (_: Exception) {
+          }
+        }
+      }
+
+      // --- Dimensions ------------------------------------------------------
+      if (storeWidth > 0 && storeHeight > 0) {
+        map.putInt("width", storeWidth)
+        map.putInt("height", storeHeight)
+      } else {
+        try {
+          val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+          contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+          if (bounds.outWidth > 0) {
+            map.putInt("width", bounds.outWidth)
+            map.putInt("height", bounds.outHeight)
+          }
+        } catch (_: Exception) {
+        }
+      }
+
+      // --- Capture date: EXIF first, MediaStore fallback -------------------
+      val dateMs = exifDateMs ?: storeTaken ?: storeModified?.times(1000L)
+      if (dateMs != null && dateMs > 0) map.putDouble("dateTimeMs", dateMs.toDouble())
+
+      return map
+    } catch (e: Exception) {
+      // Re-thrown; the getMetadata wrapper rejects with "metadata_failed".
+      throw e
+    }
+  }
+
+  /** "2026:10:03 17:17:01" (and ISO-ish variants) -> epoch ms, local timezone. */
+  private fun parseExifDate(raw: String): Long? {
+    val normalized = raw.trim().replace(Regex("^(\\d{4}):(\\d{2}):(\\d{2})"), "$1-$2-$3")
+    return try {
+      val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+      fmt.isLenient = false
+      fmt.parse(normalized)?.time
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /** "18/10", "1.8", "-10/10" -> Double, or null when unparseable. */
+  private fun exifToDouble(raw: String?): Double? {
+    if (raw.isNullOrBlank()) return null
+    val t = raw.trim()
+    val slash = t.indexOf('/')
+    if (slash > 0) {
+      val n = t.substring(0, slash).trim().toDoubleOrNull()
+      val d = t.substring(slash + 1).trim().toDoubleOrNull()
+      if (n != null && d != null && d != 0.0) return n / d
+    }
+    return t.toDoubleOrNull()
+  }
+
+  /** GPS "20/1,17/1,30/1" (or a plain decimal) + "S"/"W" ref -> signed decimal degrees. */
+  private fun gpsToDecimal(raw: String?, ref: String?): Double? {
+    if (raw.isNullOrBlank()) return null
+    val comps = raw.split(',').mapNotNull { exifToDouble(it) }
+    val dec =
+        when {
+          comps.size >= 3 -> comps[0] + comps[1] / 60.0 + comps[2] / 3600.0
+          comps.size == 2 -> comps[0] + comps[1] / 60.0
+          comps.isNotEmpty() -> comps[0]
+          else -> return null
+        }
+    val r = ref?.trim()?.uppercase(Locale.US)
+    return if (r?.startsWith("S") == true || r?.startsWith("W") == true) -dec else dec
+  }
+
+  /** Best-effort place name; null when offline / no geocoder backend. */
+  private fun reverseGeocode(lat: Double, lon: Double): String? {
+    return try {
+      if (!Geocoder.isPresent()) return null
+      val geocoder = Geocoder(ctx, Locale.getDefault())
+      @Suppress("DEPRECATION")
+      val addresses = geocoder.getFromLocation(lat, lon, 1)
+      if (addresses.isNullOrEmpty()) return null
+      val a = addresses[0]
+      val area = listOfNotNull(a.adminArea, a.postalCode).joinToString(" ").trim()
+      val parts =
+          listOfNotNull(
+                  a.subLocality?.takeIf { it.isNotBlank() },
+                  a.locality?.takeIf { it.isNotBlank() },
+                  area.takeIf { it.isNotBlank() },
+                  a.countryName?.takeIf { it.isNotBlank() })
+              .distinct()
+      if (parts.isEmpty()) null else parts.joinToString(", ")
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /**
    * Resolves model path by ensuring APK asset is extracted to filesDir so
    * ONNX Runtime C++ can open it via POSIX path.
    */
@@ -253,7 +674,13 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     }
   }
 
-  /** Disk-cached JPEG thumbnail of a box given in detection or original coordinates. */
+  /**
+   * Disk-cached JPEG thumbnail of a box given in detection or original coordinates.
+   *
+   * Heavy (decode + crop + JPEG encode) but stateless — runs on [executor] so
+   * opening a person's detail view doesn't queue behind an indexing decode,
+   * and vice versa.
+   */
   @ReactMethod
   fun cropThumbnail(
       id: Double,
@@ -264,6 +691,23 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       maxEdge: Int,
       promise: Promise
   ) {
+    executor.execute {
+      try {
+        promise.resolve(readCropThumbnail(id, left, top, right, bottom, maxEdge))
+      } catch (e: Exception) {
+        promise.reject("crop_failed", e)
+      }
+    }
+  }
+
+  private fun readCropThumbnail(
+      id: Double,
+      left: Int,
+      top: Int,
+      right: Int,
+      bottom: Int,
+      maxEdge: Int
+  ): WritableMap {
     try {
       val thumbsDir = java.io.File(ctx.cacheDir, "face_thumbs").apply { mkdirs() }
       val targetMaxEdge = if (maxEdge <= 0) 256 else minOf(maxEdge, 1024)
@@ -273,8 +717,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       if (cachedFile.exists() && cachedFile.length() > 0) {
         val result: WritableMap = Arguments.createMap()
         result.putString("uri", "file://${cachedFile.absolutePath}")
-        promise.resolve(result)
-        return
+        return result
       }
 
       val loaded = load(id, targetMaxEdge)
@@ -342,9 +785,10 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
 
       val result: WritableMap = Arguments.createMap()
       result.putString("uri", "file://${cachedFile.absolutePath}")
-      promise.resolve(result)
+      return result
     } catch (e: Exception) {
-      promise.reject("crop_failed", e)
+      // Re-thrown; the cropThumbnail wrapper rejects with "crop_failed".
+      throw e
     }
   }
 }

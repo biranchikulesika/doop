@@ -5,28 +5,76 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.database.Cursor
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.util.LruCache
 import android.util.Size
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
 /**
- * Ultra-fast native thumbnail provider for React Native.
- * Serves hardware/system-cached 360x360 thumbnails from Android MediaStore.
+ * Native thumbnail provider for React Native: `content://com.app.gallery.thumb/<id>`.
  *
- * Caches downscaled thumbnails to app cacheDir so subsequent loads are instant (0.1ms)
- * and consume 100x less RAM than loading raw 50-Megapixel camera photos in Fresco.
+ * Every response is bounded to [REQUESTED_SIZE] on the long edge — this
+ * provider never decodes or streams a full-resolution original. The old
+ * fallback (`openFileDescriptor` on the raw MediaStore image) handed 12–50MP
+ * JPEGs to the consumer, which decodes them into memory: that is a guaranteed
+ * jank/OOM path on a budget device.
+ *
+ * Three serving layers:
+ *  1. bounded in-memory LRU of encoded JPEG bytes, 24MB, key `<id>:<size>`
+ *  2. app-cache JPEG on disk (atomic tmp + rename), keyed `<id>` — reuses the
+ *     cache files written by earlier versions of this provider
+ *  3. generation: MediaStore `loadThumbnail` (Q+) / MINI_KIND (older), with an
+ *     `inSampleSize`-bounded manual decode as the last resort
+ *
+ * The URI carries only the id (App.tsx builds it as `.../thumb/<id>`), so the
+ * requested display size is fixed at [REQUESTED_SIZE]; the cache key still
+ * includes the size so a future sized URI cannot collide with old entries.
  */
 class GalleryThumbnailProvider : ContentProvider() {
 
   companion object {
     const val AUTHORITY = "com.app.gallery.thumb"
+
+    /**
+     * Grid and dock cells render at ~108dp @3x ≈ 324px, so 360 covers every
+     * current consumer (and matches the size previous versions cached).
+     *
+     * RGB_565-vs-ARGB_8888: the manual decode path uses RGB_565 — thumbnails
+     * are JPEGs (no alpha channel to preserve) shown at ~108px, 16-bit colour
+     * halves decode + encode memory with no visible loss, and on a 2GB budget
+     * device halving a burst of thumbnail decodes matters. The consumer
+     * decodes the shipped JPEG itself and picks its own config anyway.
+     */
+    const val REQUESTED_SIZE = 360
+
+    /** Budget-device memory cap for encoded thumbnails (~900 at ~26KB each). */
+    private const val MEM_LRU_BYTES = 24 * 1024 * 1024
   }
 
   private lateinit var thumbsDir: File
+
+  /**
+   * In-memory LRU keyed `<id>:<size>` holding ENCODED JPEG bytes — a
+   * ContentProvider can only hand bytes to its consumer, so caching decoded
+   * bitmaps would buy nothing. `sizeOf` reports byte length so the 24MB cap
+   * is exact; LruCache trims synchronously on put.
+   */
+  private val memThumbs = object : LruCache<String, ByteArray>(MEM_LRU_BYTES) {
+    override fun sizeOf(key: String, value: ByteArray): Int = value.size
+  }
+
+  /** Short-lived daemon writers streaming memory-cache hits through a pipe. */
+  private val pipeWriters = Executors.newCachedThreadPool { r ->
+    Thread(r, "gallery-thumb-pipe").apply { isDaemon = true }
+  }
 
   override fun onCreate(): Boolean {
     val ctx = context ?: return false
@@ -34,56 +82,130 @@ class GalleryThumbnailProvider : ContentProvider() {
     return true
   }
 
-  override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
-    val ctx = context ?: return null
-    val idStr = uri.lastPathSegment ?: return null
-    val id = idStr.toLongOrNull() ?: return null
+  override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+    if (!mode.contains('r')) {
+      throw FileNotFoundException("thumbnails are read-only (mode=$mode)")
+    }
+    val idStr = uri.lastPathSegment ?: throw FileNotFoundException("missing id in $uri")
+    val id = idStr.toLongOrNull() ?: throw FileNotFoundException("bad id '$idStr'")
+    val size = REQUESTED_SIZE
+    val key = "$id:$size"
 
+    // 1) memory hit — stream the encoded bytes through a pipe.
+    memThumbs.get(key)?.let { return serveBytes(it) }
+
+    // 2) disk hit — open the cached JPEG directly, no thread involved.
     val cachedFile = File(thumbsDir, "$id.jpg")
     if (cachedFile.exists() && cachedFile.length() > 0) {
       return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
+    // 3) generate a size-bounded thumbnail. Never the original file.
+    val bitmap =
+        generateThumbnail(id, size)
+            ?: throw FileNotFoundException("thumbnail unavailable for $id")
+    val bytes =
+        ByteArrayOutputStream().use { out ->
+          bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+          out.toByteArray()
+        }
+    bitmap.recycle()
+    memThumbs.put(key, bytes)
+
+    // Best-effort disk cache for the next request; the memory cache still
+    // serves this one if flash is full or the write fails.
+    try {
+      val tmp = File(thumbsDir, "$id.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
+      FileOutputStream(tmp).use { it.write(bytes) }
+      if (!tmp.renameTo(cachedFile)) {
+        if (!cachedFile.exists()) {
+          tmp.copyTo(cachedFile, overwrite = true)
+        }
+        tmp.delete()
+      }
+    } catch (_: Throwable) {
+    }
+
+    if (cachedFile.exists() && cachedFile.length() > 0) {
+      return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+    return serveBytes(bytes)
+  }
+
+  /**
+   * A thumbnail whose long edge is at most ~2x [size] at decode time, then
+   * scaled to [size]. Returns null on failure — the caller rejects the open
+   * rather than falling back to the full-resolution original.
+   */
+  private fun generateThumbnail(id: Long, size: Int): Bitmap? {
+    val resolver = context?.contentResolver ?: return null
     val imageUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
 
-    try {
-      val bitmap: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        ctx.contentResolver.loadThumbnail(imageUri, Size(360, 360), null)
-      } else {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      try {
+        resolver.loadThumbnail(imageUri, Size(size, size), null)?.let { return it }
+      } catch (_: Throwable) {
+        // fall through to the manual decode
+      }
+    } else {
+      try {
         @Suppress("DEPRECATION")
-        MediaStore.Images.Thumbnails.getThumbnail(
-          ctx.contentResolver,
-          id,
-          MediaStore.Images.Thumbnails.MINI_KIND,
-          null
-        )
+        val legacy =
+            MediaStore.Images.Thumbnails.getThumbnail(
+                resolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
+        legacy?.let { return it }
+      } catch (_: Throwable) {
+        // fall through to the manual decode
       }
+    }
 
-      if (bitmap != null) {
-        val tempFile = File(thumbsDir, "$id.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
-        FileOutputStream(tempFile).use { out ->
-          bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
-        }
-        bitmap.recycle()
-        if (!tempFile.renameTo(cachedFile)) {
-          if (!cachedFile.exists()) {
-            tempFile.copyTo(cachedFile, overwrite = true)
+    // Last resort: downsample the original ourselves. inSampleSize caps the
+    // decode at 2x the target and RGB_565 halves the buffer, so a 50MP photo
+    // never materialises near full size.
+    return try {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      resolver.openInputStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+      if (bounds.outWidth <= 0) return null
+      var sample = 1
+      while (maxOf(bounds.outWidth, bounds.outHeight) / sample > size * 2) sample *= 2
+      val opts =
+          BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
           }
-          tempFile.delete()
-        }
-        if (cachedFile.exists() && cachedFile.length() > 0) {
-          return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+      var bmp =
+          resolver.openInputStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+              ?: return null
+      val longEdge = maxOf(bmp.width, bmp.height)
+      if (longEdge > size) {
+        val scaled =
+            Bitmap.createScaledBitmap(
+                bmp, bmp.width * size / longEdge, bmp.height * size / longEdge, true)
+        if (scaled !== bmp) bmp.recycle()
+        bmp = scaled
+      }
+      bmp
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  /** Write encoded bytes into a pipe and hand the read end to the consumer. */
+  private fun serveBytes(bytes: ByteArray): ParcelFileDescriptor {
+    val (read, write) = ParcelFileDescriptor.createPipe()
+    pipeWriters.execute {
+      try {
+        FileOutputStream(write.fileDescriptor).use { it.write(bytes) }
+      } catch (_: Throwable) {
+        // Consumer hung up; closing below signals EOF either way.
+      } finally {
+        try {
+          write.close()
+        } catch (_: Throwable) {
         }
       }
-    } catch (_: Throwable) {
-      // If hardware thumbnail extraction fails, fallback to original image stream
     }
-
-    try {
-      return ctx.contentResolver.openFileDescriptor(imageUri, "r")
-    } catch (_: Throwable) {
-      return null
-    }
+    return read
   }
 
   override fun query(

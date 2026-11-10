@@ -156,4 +156,9 @@ export const GalleryNative = {
   },
 
   getModelPath: async (name: string): Promise<string> => name,
+
+  // Web stubs: the photo viewer calls these; browser preview has no native module.
+  getMetadata: async (_id: number): Promise<Record<string, unknown>> => ({}),
+  sharePhoto: async (_mimeType: string, _uri: string): Promise<void> => {},
+  deletePhoto: async (_id: number): Promise<boolean> => true,
 };

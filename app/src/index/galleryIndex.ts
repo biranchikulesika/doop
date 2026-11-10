@@ -5,14 +5,45 @@
  * A person's identity is anchored on one specific face (imageId + faceIndex),
  * which is stable as long as that photo is not re-indexed into a different
  * person. Re-clustering then carries the name over instead of losing it.
+ *
+ * Performance shape for a full-size gallery (thousands of photos, thousands of
+ * faces) — three rules keep the background pass from eating the whole phone:
+ *
+ * 1. The index is written on a TIME budget, not a per-photo budget. `face_index.json`
+ *    holds every 512-d embedding (tens of MB), so serializing it a couple of
+ *    times per photo cost more CPU and flash I/O than the inference itself.
+ * 2. New photos APPEND to the cached clusters (one cosine per new-face x
+ *    library-face) instead of invalidating them. The old code re-clustered the
+ *    whole library every 3 photos: total cost grows quadratically with library
+ *    size, which is why a big gallery appeared to stall after a few hundred
+ *    photos.
+ * 3. One EXACT average-linkage re-cluster runs at an indexing boundary (or
+ *    once the app has been quiet), time-sliced so it never freezes a frame.
+ *    Everything persisted next to a fresh image list comes from that pass.
  */
 import { GalleryNative, type GalleryImage } from '../native/gallery';
-import { clusterFaces } from '../ml/cluster';
+import { clusterFaces, clusterFacesAsync } from '../ml/cluster';
 import { facesIn } from '../ml/ort';
 import { cosineDistance } from '../ml/recognize';
 
 export const THRESHOLD = 0.65;
 const FILE = 'face_index.json';
+
+/**
+ * A *shallow* snapshot of the current index (array of `IndexedImage`, not
+ * their fields). Two snapshots are equal when they point at the same image
+ * objects in the same order, so any photo that is added, removed, or edited
+ * is seen as a change without comparing 512-d embeddings.
+ */
+export type ImageSnapshot = IndexedImage[];
+
+function snapshot(images: IndexedImage[]): ImageSnapshot {
+  const copy = new Array<IndexedImage | null>(images.length);
+  for (let i = 0; i < images.length; i++) {
+    copy[i] = images[i];
+  }
+  return copy as ImageSnapshot;
+}
 
 export type StoredFace = {
   /** Index within the image, matching insertion order. */
@@ -48,60 +79,9 @@ function emptyState(): Persisted {
   return { images: [], labels: { ...activeLabels }, clusters: [] };
 }
 
-export async function loadState(): Promise<Persisted> {
-  try {
-    const raw = await GalleryNative.readText(FILE);
-    if (!raw) {
-      return emptyState();
-    }
-    const parsed = JSON.parse(raw) as Persisted;
-    const loadedLabels = parsed.labels ?? {};
-    activeLabels = { ...loadedLabels };
-    const images = Array.isArray(parsed.images) ? parsed.images : [];
-
-    // Reconstruct face refs
-    const refs: FaceRef[] = [];
-    for (const img of images) {
-      for (const f of img.faces) {
-        refs.push({
-          imageId: img.id,
-          faceIndex: f.i,
-          bbox: f.bbox,
-          embedding: Float32Array.from(f.embedding),
-        });
-      }
-    }
-
-    if (Array.isArray(parsed.clusters) && parsed.clusters.length > 0) {
-      cachedImagesRef = images;
-      cachedFaceRefs = refs;
-      cachedClusters = parsed.clusters;
-    }
-
-    return {
-      images,
-      labels: { ...activeLabels },
-      clusters: cachedClusters.length > 0 ? cachedClusters : parsed.clusters,
-    };
-  } catch {
-    // A corrupt index just means re-indexing, which is cheap enough.
-    return emptyState();
-  }
-}
-
-async function saveState(state: Persisted): Promise<void> {
-  const toSave: Persisted = {
-    ...state,
-    clusters: cachedClusters.length > 0 ? cachedClusters : state.clusters,
-  };
-  await GalleryNative.writeText(FILE, JSON.stringify(toSave));
-}
-
-/**
- * Index any gallery images we have not seen before. New images are added to the
- * existing index without re-running detection on photos already processed.
- */
-export const BATCH_LIMIT = 20;
+/* -------------------------------------------------------------------------- */
+/* Cluster cache                                                              */
+/* -------------------------------------------------------------------------- */
 
 type FaceRef = {
   imageId: number;
@@ -113,22 +93,351 @@ type FaceRef = {
 let cachedImagesRef: IndexedImage[] | null = null;
 let cachedFaceRefs: FaceRef[] = [];
 let cachedClusters: number[][] = [];
+let cachedSnapshot: ImageSnapshot | null = null;
+
+/** Faces attached since the last exact (full average-linkage) re-cluster. */
+let facesSinceExact = 0;
+/** Wall-clock of the last exact re-cluster. */
+let lastExactAt = Date.now();
+/** Two exact re-clusters never run at once (interval tick vs. pass end). */
+let reclusterRunning = false;
+
+/**
+ * After enough faces have been attached since the last exact pass — or the app
+ * has sat quiet for a while — folds the greedy attachments back into one true
+ * average-linkage clustering (it can fix two clusters a new photo bridged).
+ */
+export const EXACT_AFTER_NEW_FACES = 64;
+export const EXACT_AFTER_IDLE_MS = 60_000;
 
 export function invalidateClusterCache() {
   cachedImagesRef = null;
   cachedFaceRefs = [];
   cachedClusters = [];
+  cachedSnapshot = null;
+  facesSinceExact = 0;
+  lastExactAt = Date.now();
 }
 
-export const GENTLE_DELAY_MS = 80; // 80ms gentle idle delay between photos: leaves UI 100% fluid & phone cold
-export const SAVE_INTERVAL = 2; // Save to flash disk every 2 photos: zero progress loss
+/**
+ * Returns true when `currentImages` is unchanged since `prevImages`.
+ * (a) Both point at the exact same array, or
+ * (b) Every image object in `prevImages` is identical to the one in the same
+ *     slot of `currentImages` (reference equality of the image *values*, not
+ *     of the array), so a re-loaded index is still `prevImages`.
+ */
+export function isCacheStillValid(
+  prevImages: IndexedImage[] | null,
+  currentImages: IndexedImage[],
+): boolean {
+  if (prevImages === null) return false;
+  if (prevImages === currentImages) return true;
+  if (prevImages.length !== currentImages.length) return false;
+  for (let i = 0; i < prevImages.length; i++) {
+    if (prevImages[i] !== currentImages[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * True when `next` is `prev` plus appended entries — the only shape the
+ * background indexer produces (`indexNewImages` pushes onto a copy of the list
+ * it was handed). In that case the cached clusters can be *extended* instead of
+ * recomputed from scratch.
+ */
+function isAppendOnly(prev: IndexedImage[] | null, next: IndexedImage[]): boolean {
+  if (prev === null || prev.length > next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (prev[i] !== next[i]) return false;
+  }
+  // Identical arrays are "append by zero", handled by the validity check first.
+  return prev.length < next.length;
+}
+
+function buildRefs(images: IndexedImage[]): FaceRef[] {
+  const refs: FaceRef[] = [];
+  for (const img of images) {
+    for (const f of img.faces) {
+      refs.push({
+        imageId: img.id,
+        faceIndex: f.i,
+        bbox: f.bbox,
+        embedding: Float32Array.from(f.embedding),
+      });
+    }
+  }
+  return refs;
+}
+
+/**
+ * Persisted clusters are only trustworthy when they cover exactly the images
+ * they were stored with (every reference in range, one member per face). The
+ * old format could pair a fresh image list with stale indices — on reload that
+ * maps faces onto the wrong people, or off the end of the array. Anything that
+ * fails this check is ignored and re-clustered.
+ */
+function clustersMatchRefs(clusters: number[][] | undefined, refCount: number): boolean {
+  if (!Array.isArray(clusters)) return false;
+  let seen = 0;
+  for (const c of clusters) {
+    if (!Array.isArray(c)) return false;
+    for (const m of c) {
+      if (!Number.isInteger(m) || m < 0 || m >= refCount) return false;
+    }
+    seen += c.length;
+  }
+  return seen === refCount;
+}
+
+function dropDeadLabels(refs: FaceRef[]): void {
+  const live = new Set(refs.map(r => `${r.imageId}:${r.faceIndex}`));
+  for (const k of Object.keys(activeLabels)) {
+    if (!live.has(k)) delete activeLabels[k];
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Persistence                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * In-memory mirror of the persisted index. `face_index.json` holds every
+ * embedding in the library (tens of MB once the gallery is indexed) and the
+ * background sync used to re-read + re-parse it on every 25 s tick — a visible
+ * hitch each time. Every write refreshes this mirror, so later loads are a
+ * reference return and the file is read at most once per app run.
+ */
+let persisted: Persisted | null = null;
+
+export async function loadState(): Promise<Persisted> {
+  if (persisted) return persisted;
+  try {
+    const raw = await GalleryNative.readText(FILE);
+    if (!raw) {
+      persisted = emptyState();
+      return persisted;
+    }
+    const parsed = JSON.parse(raw) as Persisted;
+    activeLabels = { ...(parsed.labels ?? {}) };
+    const images = Array.isArray(parsed.images) ? parsed.images : [];
+
+    const refs = buildRefs(images);
+    const warm = clustersMatchRefs(parsed.clusters, refs.length);
+    if (warm) {
+      cachedImagesRef = images;
+      cachedFaceRefs = refs;
+      cachedClusters = parsed.clusters as number[][];
+      cachedSnapshot = snapshot(images);
+      facesSinceExact = 0;
+      lastExactAt = Date.now();
+    }
+
+    persisted = {
+      images,
+      labels: { ...activeLabels },
+      clusters: warm ? parsed.clusters : [],
+    };
+    return persisted;
+  } catch {
+    // A corrupt index just means re-indexing, which is cheap enough.
+    persisted = emptyState();
+    return persisted;
+  }
+}
+
+async function saveState(state: Persisted): Promise<void> {
+  // Clusters are only written next to images they were actually computed for.
+  // An indexing pass appends photos between exact re-clusters, and pairing a
+  // fresh image list with stale cluster indices would make the next launch
+  // assign faces to the wrong people. When they are stale we store an empty
+  // list and the next launch re-clusters once (chunked — see ensureClusters).
+  const fresh =
+    cachedImagesRef !== null && isCacheStillValid(cachedImagesRef, state.images);
+  const toSave: Persisted = { ...state, clusters: fresh ? cachedClusters : [] };
+  persisted = toSave;
+  await GalleryNative.writeText(FILE, JSON.stringify(toSave));
+}
+
+export function touchPersisted(state: Persisted): Persisted {
+  // Bound to the single source of truth used across the app so the cheap
+  // cluster cache (`people`) and the persisted label map stay in sync.
+  return { ...state, labels: { ...state.labels } };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Clustering (exact and incremental)                                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Full average-linkage re-cluster over every indexed face. Synchronous — use
+ * only for cold/small paths; `reclusterExact` wraps the chunked version.
+ */
+function rebuildClusters(images: IndexedImage[], state: Persisted): void {
+  const refs = buildRefs(images);
+  if (refs.length === 0) {
+    cachedImagesRef = images;
+    cachedFaceRefs = [];
+    cachedClusters = [];
+    cachedSnapshot = null;
+    facesSinceExact = 0;
+    lastExactAt = Date.now();
+    return;
+  }
+  const clusters = clusterFaces(refs.map(r => r.embedding), THRESHOLD);
+  cachedImagesRef = images;
+  cachedFaceRefs = refs;
+  cachedClusters = clusters;
+  cachedSnapshot = snapshot(images);
+  dropDeadLabels(refs);
+  facesSinceExact = 0;
+  lastExactAt = Date.now();
+  saveState({ ...state, clusters }).catch(() => {});
+}
+
+/**
+ * Append-only fast path: attach the newly indexed faces to the clusters we
+ * already have. A face joins the cluster whose *average* cosine distance to its
+ * members is below THRESHOLD — the exact merge condition average linkage would
+ * test — otherwise it starts its own. Cost is one cosine per (new face x
+ * library face), i.e. O(library) per photo instead of a full O(library²)
+ * rebuild every few photos.
+ */
+function attachNewImages(images: IndexedImage[]): void {
+  const prev = cachedImagesRef;
+  if (prev === null) return;
+  const refs = cachedFaceRefs;
+  const clusters = cachedClusters;
+
+  for (let i = prev.length; i < images.length; i++) {
+    const img = images[i];
+    for (const f of img.faces) {
+      const idx = refs.length;
+      const ref: FaceRef = {
+        imageId: img.id,
+        faceIndex: f.i,
+        bbox: f.bbox,
+        embedding: Float32Array.from(f.embedding),
+      };
+      refs.push(ref);
+
+      let bestC = -1;
+      let bestAvg = Infinity;
+      for (let c = 0; c < clusters.length; c++) {
+        const members = clusters[c];
+        let sum = 0;
+        for (let k = 0; k < members.length; k++) {
+          sum += cosineDistance(ref.embedding, refs[members[k]].embedding);
+        }
+        const avg = sum / members.length;
+        if (avg < bestAvg) {
+          bestAvg = avg;
+          bestC = c;
+        }
+      }
+      if (bestC >= 0 && bestAvg < THRESHOLD) {
+        clusters[bestC].push(idx);
+      } else {
+        clusters.push([idx]);
+      }
+      facesSinceExact++;
+    }
+  }
+
+  // Everything above mutates the cached arrays in place, so only the image
+  // list reference needs refreshing.
+  cachedImagesRef = images;
+  cachedSnapshot = null;
+}
+
+export function needsExactRecluster(): boolean {
+  if (facesSinceExact === 0) return false;
+  return (
+    facesSinceExact >= EXACT_AFTER_NEW_FACES ||
+    Date.now() - lastExactAt >= EXACT_AFTER_IDLE_MS
+  );
+}
+
+/**
+ * One exact re-cluster of the whole index, time-sliced so the UI keeps
+ * rendering between row chunks. Returns a *new* state object when the
+ * clustering changed (so callers can tell whether to re-render), or the input
+ * untouched when another re-cluster is already running.
+ */
+export async function reclusterExact(state: Persisted): Promise<Persisted> {
+  if (reclusterRunning) return state;
+  reclusterRunning = true;
+  try {
+    const images = state.images;
+    const refs = buildRefs(images);
+    let clusters: number[][] = [];
+    if (refs.length === 1) {
+      clusters = [[0]];
+    } else if (refs.length > 1) {
+      clusters = await clusterFacesAsync(refs.map(r => r.embedding), THRESHOLD);
+    }
+    cachedImagesRef = images;
+    cachedFaceRefs = refs;
+    cachedClusters = clusters;
+    cachedSnapshot = snapshot(images);
+    dropDeadLabels(refs);
+    facesSinceExact = 0;
+    lastExactAt = Date.now();
+
+    const next = { ...state, labels: { ...activeLabels } };
+    await saveState(next);
+    return next;
+  } finally {
+    reclusterRunning = false;
+  }
+}
+
+/**
+ * Call at an indexing-pass boundary (and on idle ticks): runs an exact
+ * re-cluster when enough faces were attached since the last one, or the app
+ * has been quiet for a minute. Returns `state` unchanged otherwise, so callers
+ * can compare identities before re-rendering.
+ */
+export async function maybeReclusterExact(state: Persisted): Promise<Persisted> {
+  // `needsExactRecluster` already covers both rules (enough new faces, or an
+  // idle minute since the last exact pass) and never fires when nothing was
+  // attached — a fresh launch with warm persisted clusters has nothing to do.
+  return needsExactRecluster() ? reclusterExact(state) : state;
+}
+
+/**
+ * Startup warm-up. When the persisted file has images whose clusters were not
+ * stored next to them (the app was killed mid-pass), cluster them here —
+ * chunked — instead of letting the first `people()` render block the UI for
+ * seconds. Returns `state` untouched when the persisted clusters are warm.
+ */
+export async function ensureClusters(state: Persisted): Promise<Persisted> {
+  if (state.images.length === 0) return state;
+  if (isCacheStillValid(cachedImagesRef, state.images)) return state;
+  return reclusterExact(state);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Indexing                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export const BATCH_LIMIT = 20;
+
+export const GENTLE_DELAY_MS = 60; // 60ms gentle idle delay between photos: leaves UI 100% fluid & phone cold
+/** Time-boxed persistence: bounds the work a process kill can lose. */
+export const SAVE_EVERY_MS = 8000;
+/** At most one UI rebuild per this interval while indexing (plus the 1st photo). */
+export const UI_UPDATE_EVERY_MS = 1200;
 
 export type IndexProgressCallback = (done: number, total: number, current: GalleryImage) => void;
 
 /**
  * Gentle, battery-friendly on-device background indexing.
- * Runs at a very low CPU duty cycle (<2%), saving progress frequently to prevent
- * any lost work, and processing newest photos first so newly captured pictures appear immediately.
+ * Runs at a very low CPU duty cycle (<2%), saving progress frequently enough
+ * that a kill loses at most SAVE_EVERY_MS of work, and processes photos in
+ * MediaStore order so newly captured pictures appear immediately.
+ *
+ * There is deliberately NO cap on how many photos one pass handles: the whole
+ * gallery is indexed, end to end.
  */
 export async function indexNewImages(
   state: Persisted,
@@ -146,8 +455,9 @@ export async function indexNewImages(
 
   let current = { ...state, labels: { ...activeLabels } };
   const images = state.images.slice();
-  let unsavedCount = 0;
   let addedCount = 0;
+  let lastSaveAt = 0;
+  let lastUiAt = 0;
 
   for (let n = 0; n < pending.length; n++) {
     if (shouldStop?.()) {
@@ -173,19 +483,25 @@ export async function indexNewImages(
         })),
       });
 
-      unsavedCount++;
       addedCount++;
 
-      // Progress persistence: every 2 photos, save to disk so progress is NEVER lost
-      if (unsavedCount >= SAVE_INTERVAL) {
+      const now = Date.now();
+
+      // Persist on a time budget (first photo always saves). Serializing a
+      // multi-MB index every couple of photos was the single biggest source of
+      // CPU + flash churn during a scan.
+      if (now - lastSaveAt >= SAVE_EVERY_MS) {
+        lastSaveAt = now;
         current = { images: images.slice(), labels: { ...activeLabels } };
         await saveState(current);
-        unsavedCount = 0;
       }
 
-      // Responsive UI update: update on 1st photo with faces, then every 3 photos
-      if (addedCount === 1 || addedCount % 3 === 0) {
-        invalidateClusterCache();
+      // Refresh the UI at most once per UI_UPDATE_EVERY_MS (plus the first
+      // photo). Clusters are intentionally NOT invalidated here: `people()`
+      // append-attaches new faces to the cached clusters, which is orders of
+      // magnitude cheaper than the full re-cluster this used to trigger.
+      if (addedCount === 1 || now - lastUiAt >= UI_UPDATE_EVERY_MS) {
+        lastUiAt = now;
         current = { images: images.slice(), labels: { ...activeLabels } };
         onUpdate?.(current);
       }
@@ -207,9 +523,9 @@ export async function indexNewImages(
     }
   }
 
-  // Final save if any unsaved progress remains
-  if (unsavedCount > 0 || addedCount > 0) {
-    invalidateClusterCache();
+  // Always persist what was indexed — a stopped pass (app backgrounded) is
+  // exactly when the progress matters most.
+  if (addedCount > 0) {
     current = { images: images.slice(), labels: { ...activeLabels } };
     await saveState(current);
     onUpdate?.(current);
@@ -218,43 +534,32 @@ export async function indexNewImages(
   return current;
 }
 
-/** Group every indexed face into people, largest group first. */
+/* -------------------------------------------------------------------------- */
+/* People (the cached view over the clusters)                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Group every indexed face into people, largest group first.
+ *
+ * Cheap on every call: an unchanged index is a cache hit; an index that only
+ * GREW (the background indexer's normal shape) attaches the new faces in
+ * O(new x library) and returns; anything else (photos removed or edited)
+ * triggers one synchronous exact re-cluster, which only happens on
+ * `forgetImages` / cold starts without persisted clusters.
+ */
 export function people(state: Persisted): Person[] {
   const images = state.images;
-  // If images haven't changed, reuse precomputed clusters (0ms operation for renaming)
-  const isCacheValid =
-    cachedImagesRef === images ||
-    (cachedImagesRef !== null &&
-      cachedImagesRef.length === images.length &&
-      cachedImagesRef.every((img, idx) => img === images[idx]));
 
-  let refs = cachedFaceRefs;
-  let clusters = cachedClusters;
-
-  if (!isCacheValid) {
-    refs = [];
-    for (const img of images) {
-      for (const f of img.faces) {
-        refs.push({
-          imageId: img.id,
-          faceIndex: f.i,
-          bbox: f.bbox,
-          embedding: Float32Array.from(f.embedding),
-        });
-      }
+  if (!isCacheStillValid(cachedImagesRef, images)) {
+    if (isAppendOnly(cachedImagesRef, images)) {
+      attachNewImages(images);
+    } else {
+      rebuildClusters(images, state);
     }
-    if (refs.length === 0) {
-      cachedImagesRef = images;
-      cachedFaceRefs = [];
-      cachedClusters = [];
-      return [];
-    }
-    clusters = clusterFaces(refs.map(r => r.embedding), THRESHOLD);
-    cachedImagesRef = images;
-    cachedFaceRefs = refs;
-    cachedClusters = clusters;
-    saveState({ ...state, clusters }).catch(() => {});
   }
+
+  const refs = cachedFaceRefs;
+  const clusters = cachedClusters;
 
   if (refs.length === 0 || clusters.length === 0) {
     return [];
@@ -292,7 +597,12 @@ function area(b: [number, number, number, number]): number {
   return Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
 }
 
-/** Store a name against all faces in a person's cluster so it never gets lost. */
+/**
+ * Store a name against all faces in a person's cluster so it never gets lost.
+ * Labels never change which faces cluster together, so the cluster cache stays
+ * warm — renaming used to force a full library re-cluster (seconds of jank on
+ * a big gallery) for no reason.
+ */
 export async function namePerson(
   state: Persisted,
   id: string,
@@ -353,9 +663,41 @@ export function staleImageIds(state: Persisted, gallery: GalleryImage[]): number
 
 /** Drop faces that no longer match the stored embeddings. */
 export async function forgetImages(state: Persisted, ids: number[]): Promise<Persisted> {
-  invalidateClusterCache();
   const drop = new Set(ids);
   const images = state.images.filter(i => !drop.has(i.id));
+
+  // Photos were removed, which is not an append — but rather than throwing the
+  // cache away (the next people() would re-cluster the whole library, seconds
+  // of jank on a big gallery), remap the surviving members onto the compacted
+  // refs. Membership never changes for a surviving face, so the grouping stays
+  // exactly what it was: we only drop members whose photo is gone.
+  const cacheWasWarm =
+    cachedImagesRef !== null && isCacheStillValid(cachedImagesRef, state.images);
+  if (cacheWasWarm) {
+    const newRefs = buildRefs(images);
+    const newIndex = new Map<string, number>();
+    for (let i = 0; i < newRefs.length; i++) {
+      newIndex.set(`${newRefs[i].imageId}:${newRefs[i].faceIndex}`, i);
+    }
+    const newClusters: number[][] = [];
+    for (const members of cachedClusters) {
+      const mapped: number[] = [];
+      for (const m of members) {
+        const old = cachedFaceRefs[m];
+        const idx = newIndex.get(`${old.imageId}:${old.faceIndex}`);
+        if (idx !== undefined) mapped.push(idx);
+      }
+      if (mapped.length > 0) newClusters.push(mapped);
+    }
+    newClusters.sort((p, q) => q.length - p.length || p[0] - q[0]);
+    cachedImagesRef = images;
+    cachedFaceRefs = newRefs;
+    cachedClusters = newClusters;
+    cachedSnapshot = snapshot(images);
+  } else {
+    invalidateClusterCache();
+  }
+
   // Labels anchored on removed faces are meaningless now.
   const live = new Set(images.flatMap(i => i.faces.map(f => `${i.id}:${f.i}`)));
   for (const k of Object.keys(activeLabels)) {
