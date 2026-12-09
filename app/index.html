@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Face Gallery</title>
+    <link rel="stylesheet" href="/src/theme/tokens.css" />
     <style>
       html, body, #root {
         width: 100%;
@@ -12,9 +13,10 @@
         padding: 0;
         display: flex;
         flex-direction: column;
-        background-color: #0d1117;
-        color: #e6edf3;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        background-color: var(--fg-bg);
+        color: var(--fg-text-primary);
+        font-family: var(--fg-font-sans);
+        -webkit-font-smoothing: antialiased;
         overflow: hidden;
       }
       #root {
@@ -22,6 +24,16 @@
       }
       * {
         box-sizing: border-box;
+      }
+      *:focus-visible {
+        outline: 2px solid var(--fg-accent);
+        outline-offset: 2px;
+      }
+      input:focus,
+      input:focus-visible,
+      textarea:focus,
+      textarea:focus-visible {
+        outline: none;
       }
     </style>
   </head>

@@ -4,7 +4,7 @@
  * React Native cannot read image pixels itself, so the native side does the
  * MediaStore query and decoding and hands back raw RGBA.
  */
-import { NativeModules, PermissionsAndroid } from 'react-native';
+import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
 
 const { Gallery } = NativeModules;
 
@@ -16,6 +16,8 @@ export type GalleryImage = {
   height: number;
   dateTaken: number;
   location?: string;
+  mediaType?: 'image' | 'video';
+  durationMs?: number;
 };
 
 export type DecodedImage = {
@@ -78,6 +80,16 @@ export const GalleryNative = {
   requestPermission: async (): Promise<boolean> => {
     try {
       const name = await required(Gallery, 'Gallery').requiredPermission();
+      if (Platform.OS === 'android' && Platform.Version >= 33) {
+        const results = await PermissionsAndroid.requestMultiple([
+          'android.permission.READ_MEDIA_IMAGES' as never,
+          'android.permission.READ_MEDIA_VIDEO' as never,
+        ]);
+        return (
+          results['android.permission.READ_MEDIA_IMAGES'] ===
+          PermissionsAndroid.RESULTS.GRANTED
+        );
+      }
       const result = await PermissionsAndroid.request(name as never);
       return result === PermissionsAndroid.RESULTS.GRANTED;
     } catch {

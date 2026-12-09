@@ -23,6 +23,20 @@ export default defineConfig({
     __DEV__: JSON.stringify(true),
     'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'development'),
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+            return 'react-vendor';
+          }
+          if (id.includes('node_modules/react-native-web/')) {
+            return 'rnw-vendor';
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 3000,
     host: true,

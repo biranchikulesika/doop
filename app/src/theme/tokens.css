@@ -1,0 +1,74 @@
+/**
+ * Face Gallery Radical Minimal Design Tokens (tokens.css)
+ *
+ * Single Source of Truth for CSS custom properties (Vite web shell).
+ * Mirrors app/src/theme/tokens.ts.
+ *
+ * APPROVED PALETTE WHITELIST (8 Foundational Values Total):
+ *   #000000  Pure OLED Jet Black Canvas
+ *   #0F0F11  Elevated Surface (Cards, Sheets, Modals, Inputs)
+ *   #18181B  Muted / Inset / Pressed Surface
+ *   #27272A  1px Structural Hairline Border & Divider
+ *   #FAFAFA  Primary Text Ink & Monochrome Accent
+ *   #A1A1AA  Muted Text Ink
+ *   #FF453A  Destructive / Danger
+ */
+
+:root {
+  /* 1. Approved Primitive Whitelist */
+  --primitive-black: #000000;
+  --primitive-surface: #0f0f11;
+  --primitive-muted: #18181b;
+  --primitive-border: #27272a;
+  --primitive-text: #fafafa;
+  --primitive-text-muted: #a1a1aa;
+  --primitive-accent: #fafafa;
+  --primitive-danger: #ff453a;
+
+  /* 2. Semantic Tokens */
+  --fg-bg: var(--primitive-black);
+  --fg-surface: var(--primitive-surface);
+  --fg-surface-inset: var(--primitive-muted);
+  --fg-surface-glass: rgba(15, 15, 17, 0.88);
+  --fg-surface-glass-heavy: rgba(15, 15, 17, 0.96);
+  --fg-overlay-scrim: rgba(0, 0, 0, 0.60);
+  --fg-overlay-subtle: rgba(255, 255, 255, 0.12);
+
+  --fg-text-primary: var(--primitive-text);
+  --fg-text-muted: var(--primitive-text-muted);
+
+  --fg-border: var(--primitive-border);
+  --fg-border-strong: rgba(250, 250, 250, 0.24);
+
+  --fg-accent: var(--primitive-accent);
+  --fg-accent-subtle: rgba(250, 250, 250, 0.12);
+  --fg-accent-border: rgba(250, 250, 250, 0.32);
+  --fg-danger: var(--primitive-danger);
+  --fg-danger-subtle: rgba(255, 69, 58, 0.12);
+
+  /* Typography */
+  --fg-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --fg-text-xs: 11px;
+  --fg-text-sm: 12px;
+  --fg-text-md: 14px;
+  --fg-text-base: 15px;
+  --fg-text-lg: 17px;
+  --fg-text-xl: 22px;
+  --fg-text-display: 34px;
+
+  /* Radii */
+  --fg-radius-xs: 6px;
+  --fg-radius-sm: 10px;
+  --fg-radius-md: 14px;
+  --fg-radius-lg: 18px;
+  --fg-radius-sheet: 24px;
+  --fg-radius-pill: 9999px;
+
+  /* Motion */
+  --motion-fast: 100ms;
+  --motion-base: 200ms;
+  --motion-medium: 300ms;
+  --motion-slow: 400ms;
+  --ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --ease-out-sharp: cubic-bezier(0.16, 1, 0.3, 1);
+}

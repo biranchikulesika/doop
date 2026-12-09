@@ -422,7 +422,9 @@ export async function ensureClusters(state: Persisted): Promise<Persisted> {
 
 export const BATCH_LIMIT = 20;
 
-export const GENTLE_DELAY_MS = 60; // 60ms gentle idle delay between photos: leaves UI 100% fluid & phone cold
+export const GENTLE_DELAY_MS = 120; // 120ms gentle idle delay between photos: leaves UI fluid & phone cool
+export const THERMAL_COOLDOWN_EVERY = 25;
+export const THERMAL_COOLDOWN_MS = 1200; // Periodic thermal breather every 25 photos
 /** Time-boxed persistence: bounds the work a process kill can lose. */
 export const SAVE_EVERY_MS = 8000;
 /** At most one UI rebuild per this interval while indexing (plus the 1st photo). */
@@ -447,7 +449,7 @@ export async function indexNewImages(
 ): Promise<Persisted> {
   const gallery = await GalleryNative.listImages();
   const known = new Set(state.images.map(i => i.id));
-  const pending = gallery.filter(g => !known.has(g.id));
+  const pending = gallery.filter(g => g.mediaType !== 'video' && !known.has(g.id));
 
   if (pending.length === 0) {
     return state;
@@ -506,11 +508,13 @@ export async function indexNewImages(
         onUpdate?.(current);
       }
 
-      // Responsive gentle pause: delay checked in 20ms increments for instant background pause
+      // Responsive gentle pause + periodic thermal cooldown so large libraries never overheat
+      const pauseMs =
+        (n + 1) % THERMAL_COOLDOWN_EVERY === 0 ? THERMAL_COOLDOWN_MS : GENTLE_DELAY_MS;
       const startSleep = Date.now();
-      while (Date.now() - startSleep < GENTLE_DELAY_MS) {
+      while (Date.now() - startSleep < pauseMs) {
         if (shouldStop?.()) break;
-        await new Promise(r => setTimeout(r, 20));
+        await new Promise(r => setTimeout(r, 25));
       }
     } catch (e) {
       // One unreadable photo must not abort the scan

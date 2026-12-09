@@ -140,12 +140,18 @@ class GalleryThumbnailProvider : ContentProvider() {
   private fun generateThumbnail(id: Long, size: Int): Bitmap? {
     val resolver = context?.contentResolver ?: return null
     val imageUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+    val videoUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       try {
         resolver.loadThumbnail(imageUri, Size(size, size), null)?.let { return it }
       } catch (_: Throwable) {
-        // fall through to the manual decode
+        // fall through
+      }
+      try {
+        resolver.loadThumbnail(videoUri, Size(size, size), null)?.let { return it }
+      } catch (_: Throwable) {
+        // fall through to manual decode
       }
     } else {
       try {
@@ -155,7 +161,16 @@ class GalleryThumbnailProvider : ContentProvider() {
                 resolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
         legacy?.let { return it }
       } catch (_: Throwable) {
-        // fall through to the manual decode
+        // fall through
+      }
+      try {
+        @Suppress("DEPRECATION")
+        val legacyVid =
+            MediaStore.Video.Thumbnails.getThumbnail(
+                resolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null)
+        legacyVid?.let { return it }
+      } catch (_: Throwable) {
+        // fall through to manual decode
       }
     }
 

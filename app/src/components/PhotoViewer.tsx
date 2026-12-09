@@ -1,21 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   BackHandler,
   Dimensions,
   Easing,
   Image,
+  Linking,
   PanResponder,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { GalleryNative } from '../native/gallery';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { IconHeart, IconShare, IconDelete, IconBack, IconMoreVertical } from './Icons';
+import { colors, radii, spacing, typography, webGlass } from '../theme/tokens';
+import { IconHeart, IconShare, IconDelete, IconBack } from './Icons';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -25,6 +28,15 @@ export type ViewerPhoto = {
   thumbUri?: string;
   width?: number;
   height?: number;
+  mediaType?: 'image' | 'video';
+  durationMs?: number;
+};
+
+export type ViewerFacePerson = {
+  id: string;
+  name: string | null;
+  thumbUri?: string;
+  person: unknown;
 };
 
 type Metadata = Record<string, unknown>;
@@ -38,11 +50,14 @@ type PhotoViewerProps = {
   onHeartToggle: (photo: ViewerPhoto) => void;
   onDelete: (photo: ViewerPhoto) => void;
   onIndexChange?: (i: number) => void;
+  getFacesForPhoto?: (photoId: number) => ViewerFacePerson[];
+  onOpenPerson?: (face: ViewerFacePerson) => void;
+  onLabelPerson?: (face: ViewerFacePerson) => void;
 };
 
 type MetaSection = {
   key: string;
-  title: string;
+  heading?: string;
   lines: string[];
   map?: { lat: number; lon: number };
 };
@@ -118,9 +133,18 @@ const strVal = (v: unknown): string | null =>
 const MAP_ZOOM = 15;
 const TILE_SIZE = 256;
 
-function MapPreview({ lat, lon }: { lat: number; lon: number }) {
+function MapPreview({
+  lat,
+  lon,
+  photoUri,
+}: {
+  lat: number;
+  lon: number;
+  photoUri: string;
+}) {
   const [failed, setFailed] = useState(false);
-  const viewW = SCREEN_WIDTH - 32; // inside the panel's 16px padding
+  const { width: windowWidth } = useWindowDimensions();
+  const viewW = Math.max(240, (windowWidth || SCREEN_WIDTH) - 32); // inside the panel's 16px padding
   const viewH = 128;
 
   const { gridLeft, gridTop, tiles } = useMemo(() => {
@@ -154,7 +178,15 @@ function MapPreview({ lat, lon }: { lat: number; lon: number }) {
   if (failed) return null;
 
   return (
-    <View style={[styles.mapFrame, { width: viewW, height: viewH }]}>
+    <TouchableOpacity
+      activeOpacity={0.85}
+      onPress={() => {
+        void Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${lat},${lon}`);
+      }}
+      accessibilityRole="button"
+      accessibilityLabel="Open location in Google Maps"
+      style={[styles.mapFrame, { width: viewW, height: viewH }]}
+    >
       <View
         style={{
           position: 'absolute',
@@ -167,7 +199,7 @@ function MapPreview({ lat, lon }: { lat: number; lon: number }) {
         {tiles.map(t => (
           <Image
             key={t.key}
-            source={{ uri: `https://tile.openstreetmap.org/${MAP_ZOOM}/${t.wx}/${t.wy}.png` }}
+            source={{ uri: `https://mt1.google.com/vt/lyrs=m&x=${t.wx}&y=${t.wy}&z=${MAP_ZOOM}` }}
             style={{
               position: 'absolute',
               left: t.x,
@@ -181,13 +213,23 @@ function MapPreview({ lat, lon }: { lat: number; lon: number }) {
         ))}
       </View>
       <View
+        pointerEvents="none"
         style={[
-          styles.mapPin,
-          { left: viewW / 2 - 9, top: viewH / 2 - 9 },
+          styles.mapPhotoMarkerWrap,
+          { left: viewW / 2 - 19, top: viewH / 2 - 22 },
         ]}
-      />
-      <Text style={styles.mapAttribution}>© OpenStreetMap</Text>
-    </View>
+      >
+        <View style={styles.mapPhotoMarker}>
+          <Image
+            source={{ uri: photoUri }}
+            style={styles.mapPhotoMarkerImg}
+            resizeMode="cover"
+          />
+        </View>
+        <View style={styles.mapPhotoMarkerTail} />
+      </View>
+      <Text style={styles.mapAttribution}>Google Maps</Text>
+    </TouchableOpacity>
   );
 }
 
@@ -202,6 +244,9 @@ function PhotoViewer({
   onHeartToggle,
   onDelete,
   onIndexChange,
+  getFacesForPhoto,
+  onOpenPerson,
+  onLabelPerson,
 }: PhotoViewerProps) {
   const [currentIndex, setCurrentIndex] = useState(() =>
     Math.max(0, Math.min(index, photos.length - 1))
@@ -209,20 +254,61 @@ function PhotoViewer({
   const [meta, setMeta] = useState<Metadata | null>(null);
   const [metaLoading, setMetaLoading] = useState(false);
   const [showingMetadata, setShowingMetadata] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [photoTags, setPhotoTags] = useState<Record<number, string[]>>({});
-  const [tagDraft, setTagDraft] = useState('');
-  const [addingTag, setAddingTag] = useState(false);
 
   // Chrome must clear the status bar / gesture bar on edge-to-edge screens.
   const insets = useSafeAreaInsets();
+  const { width: winWidth } = useWindowDimensions();
+  const pageWidth = winWidth > 0 ? winWidth : SCREEN_WIDTH;
+  const pageStep = pageWidth + spacing.md;
 
   // Animated values.
+  const carouselX = useRef(new Animated.Value(0)).current;
+  const dismissY = useRef(new Animated.Value(0)).current;
   const photoScale = useRef(new Animated.Value(1)).current;
   const photoTX = useRef(new Animated.Value(0)).current;
   const photoTY = useRef(new Animated.Value(0)).current;
   const panelY = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
   const chromeOpacity = useRef(new Animated.Value(1)).current;
+
+  const backdropOpacity = useMemo(
+    () =>
+      dismissY.interpolate({
+        inputRange: [0, 140],
+        outputRange: [1, 0],
+        extrapolate: 'clamp',
+      }),
+    [dismissY]
+  );
+  const dismissScale = useMemo(
+    () =>
+      dismissY.interpolate({
+        inputRange: [0, 280],
+        outputRange: [1, 0.8],
+        extrapolate: 'clamp',
+      }),
+    [dismissY]
+  );
+  const sideOpacity = useMemo(
+    () =>
+      dismissY.interpolate({
+        inputRange: [0, 1],
+        outputRange: [1, 0],
+        extrapolate: 'clamp',
+      }),
+    [dismissY]
+  );
+  const combinedChromeOpacity = useMemo(
+    () =>
+      Animated.multiply(
+        chromeOpacity,
+        dismissY.interpolate({
+          inputRange: [0, 80],
+          outputRange: [1, 0],
+          extrapolate: 'clamp',
+        })
+      ),
+    [chromeOpacity, dismissY]
+  );
 
   // Mirror refs so gesture handlers read live values without re-creating.
   const scaleRef = useRef(1);
@@ -231,11 +317,16 @@ function PhotoViewer({
   const panStartTX = useRef(0);
   const panStartTY = useRef(0);
   const panelScrollY = useRef(0);
+  const isPagingRef = useRef(false);
+  const isClosingRef = useRef(false);
+  const wheelCooldownRef = useRef(0);
 
   // Latest render values, readable from the (created-once) responders.
   const latest = useRef({
     photos,
     currentIndex,
+    pageWidth,
+    pageStep,
     showingMetadata,
     metaMime: null as string | null,
     onClose,
@@ -247,6 +338,8 @@ function PhotoViewer({
   latest.current = {
     photos,
     currentIndex,
+    pageWidth,
+    pageStep,
     showingMetadata,
     metaMime: meta ? strVal(meta.mimeType) : null,
     onClose,
@@ -255,6 +348,11 @@ function PhotoViewer({
     onDelete,
     onIndexChange,
   };
+
+  useLayoutEffect(() => {
+    carouselX.setValue(0);
+    isPagingRef.current = false;
+  }, [currentIndex, carouselX]);
 
   const currentPhoto: ViewerPhoto | undefined = photos[currentIndex];
 
@@ -363,23 +461,65 @@ function PhotoViewer({
   }, [clampOffsets, photoTX, photoTY]);
 
   const goTo = useCallback(
-    (i: number) => {
-      const list = latest.current.photos;
-      if (i < 0 || i >= list.length) return;
+    (i: number, animated = true) => {
+      const { photos: list, currentIndex: cur, pageStep: step } = latest.current;
+      if (i < 0 || i >= list.length || i === cur) return;
       photoScale.stopAnimation();
       photoTX.stopAnimation();
       photoTY.stopAnimation();
+      carouselX.stopAnimation();
       scaleRef.current = 1;
       txRef.current = 0;
       tyRef.current = 0;
       photoScale.setValue(1);
       photoTX.setValue(0);
       photoTY.setValue(0);
-      setCurrentIndex(i);
-      latest.current.onIndexChange?.(i);
+
+      if (!animated) {
+        isPagingRef.current = false;
+        carouselX.setValue(0);
+        setCurrentIndex(i);
+        latest.current.onIndexChange?.(i);
+        return;
+      }
+
+      const targetX = i > cur ? -step : step;
+      isPagingRef.current = true;
+      Animated.timing(carouselX, {
+        toValue: targetX,
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setCurrentIndex(i);
+          latest.current.onIndexChange?.(i);
+        } else {
+          isPagingRef.current = false;
+        }
+      });
     },
-    [photoScale, photoTX, photoTY]
+    [carouselX, photoScale, photoTX, photoTY]
   );
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (latest.current.showingMetadata) {
+        if (e.key === 'Escape') closeMetadata();
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        goTo(latest.current.currentIndex + 1, true);
+      } else if (e.key === 'ArrowLeft') {
+        goTo(latest.current.currentIndex - 1, true);
+      } else if (e.key === 'Escape') {
+        latest.current.onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [goTo]);
 
   const handleDoubleTap = useCallback(
     (pageX: number, pageY: number) => {
@@ -417,9 +557,31 @@ function PhotoViewer({
     [clampOffsets, resetZoom, photoScale, photoTX, photoTY]
   );
 
+  const closeViewerAnimated = useCallback(() => {
+    if (isClosingRef.current) return;
+    isClosingRef.current = true;
+    dismissY.stopAnimation();
+    Animated.timing(dismissY, {
+      toValue: SCREEN_HEIGHT * 0.72,
+      duration: 220,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start(() => {
+      latest.current.onClose();
+    });
+  }, [dismissY]);
+
+  const snapBackDismiss = useCallback(() => {
+    Animated.spring(dismissY, {
+      toValue: 0,
+      tension: 120,
+      friction: 15,
+      useNativeDriver: true,
+    }).start();
+  }, [dismissY]);
+
   // ---- Metadata panel ------------------------------------------------------
   const openMetadata = useCallback(() => {
-    setMenuOpen(false);
     if (latest.current.showingMetadata) return;
     setShowingMetadata(true);
     panelY.stopAnimation();
@@ -516,23 +678,27 @@ function PhotoViewer({
             if (Math.abs(gs.dx) > Math.abs(gs.dy)) {
               gesture.mode = scaleRef.current > 1.05 ? 'pan' : 'nav';
             } else {
-              gesture.mode = 'vertical';
+              gesture.mode = scaleRef.current > 1.05 ? 'pan' : 'vertical';
             }
           }
 
           if (gesture.mode === 'nav') {
+            if (isPagingRef.current || isClosingRef.current) return;
             const { photos: list, currentIndex: i } = latest.current;
             const atEdge =
               (gs.dx > 0 && i === 0) || (gs.dx < 0 && i === list.length - 1);
-            photoTX.setValue(atEdge ? gs.dx * 0.3 : gs.dx);
+            carouselX.setValue(atEdge ? gs.dx * 0.28 : gs.dx);
           } else if (gesture.mode === 'pan') {
             txRef.current = panStartTX.current + gs.dx;
             tyRef.current = panStartTY.current + gs.dy;
             clampOffsets(scaleRef.current);
             photoTX.setValue(txRef.current);
             photoTY.setValue(tyRef.current);
+          } else if (gesture.mode === 'vertical') {
+            if (!latest.current.showingMetadata && !isClosingRef.current) {
+              dismissY.setValue(gs.dy > 0 ? gs.dy : 0);
+            }
           }
-          // 'vertical' and 'pinch' decide on release / keep scaling above.
         },
         onPanResponderRelease: (evt, gs) => {
           const { mode } = gesture;
@@ -557,18 +723,20 @@ function PhotoViewer({
           }
 
           if (mode === 'nav') {
-            const { photos: list, currentIndex: i } = latest.current;
+            if (isPagingRef.current) return;
+            const { photos: list, currentIndex: i, pageWidth: pw } = latest.current;
             const passed =
-              Math.abs(gs.dx) > 56 || Math.abs(gs.vx) > 0.7;
+              Math.abs(gs.dx) > Math.min(pw * 0.22, 90) || Math.abs(gs.vx) > 0.55;
             let target = -1;
             if (passed && gs.dx < 0 && i < list.length - 1) target = i + 1;
             else if (passed && gs.dx > 0 && i > 0) target = i - 1;
-            if (target >= 0) goTo(target);
-            else {
-              txRef.current = 0;
-              Animated.timing(photoTX, {
+            if (target >= 0) {
+              goTo(target, true);
+            } else {
+              Animated.timing(carouselX, {
                 toValue: 0,
-                duration: 180,
+                duration: 200,
+                easing: Easing.out(Easing.cubic),
                 useNativeDriver: true,
               }).start();
             }
@@ -581,15 +749,32 @@ function PhotoViewer({
           }
 
           if (mode === 'vertical') {
-            if (gs.dy < -50 || gs.vy < -0.6) openMetadata();
-            else if (gs.dy > 50 || gs.vy > 0.6) closeMetadata();
+            if (latest.current.showingMetadata) {
+              if (gs.dy > 50 || gs.vy > 0.6) closeMetadata();
+              return;
+            }
+            if (gs.dy < -50 || gs.vy < -0.6) {
+              dismissY.setValue(0);
+              openMetadata();
+            } else if (gs.dy > 110 || (gs.dy > 30 && gs.vy > 0.55)) {
+              closeViewerAnimated();
+            } else if (gs.dy > 0) {
+              snapBackDismiss();
+            }
           }
         },
         onPanResponderTerminate: () => {
-          if (gesture.mode === 'nav' || gesture.mode === 'pan') {
-            txRef.current = gesture.mode === 'nav' ? 0 : txRef.current;
-            if (gesture.mode === 'nav') photoTX.setValue(0);
-            else settlePan();
+          if (gesture.mode === 'nav') {
+            Animated.timing(carouselX, {
+              toValue: 0,
+              duration: 200,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start();
+          } else if (gesture.mode === 'pan') {
+            settlePan();
+          } else if (gesture.mode === 'vertical' && !isClosingRef.current) {
+            snapBackDismiss();
           }
           gesture.mode = 'dead';
         },
@@ -648,10 +833,6 @@ function PhotoViewer({
   // ---- Android back: close panel first, then the viewer -------------------
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (menuOpen) {
-        setMenuOpen(false);
-        return true;
-      }
       if (latest.current.showingMetadata) {
         closeMetadata();
         return true;
@@ -660,7 +841,7 @@ function PhotoViewer({
       return true;
     });
     return () => sub.remove();
-  }, [closeMetadata, onClose, menuOpen]);
+  }, [closeMetadata, onClose]);
 
   // ---- Toolbar actions -----------------------------------------------------
   const handleHeart = useCallback(() => {
@@ -683,18 +864,30 @@ function PhotoViewer({
     const out: MetaSection[] = [];
     if (!meta) return out;
 
+    // Group 1: Date & time (heading) + filename + path
     const dateMs = numVal(meta.dateTimeMs);
-    if (dateMs && dateMs > 0) {
-      const line = formatDateTime(dateMs);
-      if (line) out.push({ key: 'date', title: 'DATE AND TIME', lines: [line] });
+    const dateLine = dateMs && dateMs > 0 ? formatDateTime(dateMs) ?? undefined : undefined;
+    const filename = strVal(meta.name);
+    const rawPath = strVal(meta.path);
+    const folderPath = rawPath
+      ? (() => {
+          const idx = rawPath.lastIndexOf('/');
+          return idx > 0 ? rawPath.slice(0, idx) : rawPath;
+        })()
+      : null;
+    const fileLines = [filename, folderPath].filter((x): x is string => Boolean(x));
+    if (dateLine || fileLines.length > 0) {
+      out.push({
+        key: 'date-file',
+        heading: dateLine,
+        lines: fileLines,
+      });
     }
 
-    const filename = strVal(meta.name);
-    if (filename) out.push({ key: 'file', title: 'FILENAME', lines: [filename] });
-
+    // Group 2: Device name (heading) + file details + lens & camera settings
     const make = strVal(meta.cameraMake);
     const model = strVal(meta.cameraModel);
-    let camera: string | null = null;
+    let camera: string | undefined;
     if (model) {
       camera =
         make && !model.toLowerCase().includes(make.toLowerCase())
@@ -703,20 +896,17 @@ function PhotoViewer({
     } else if (make) {
       camera = capitalizeWords(make);
     }
-    if (camera) out.push({ key: 'camera', title: 'CAMERA', lines: [camera] });
 
     const lens = strVal(meta.lens);
     const focal = numVal(meta.focalLength);
     const lensLine = lens
       ? focal && focal > 0
-        ? `${lens} · ${formatFocal(focal)}`
+        ? `${lens} - ${formatFocal(focal)}`
         : lens
       : focal && focal > 0
       ? formatFocal(focal)
       : null;
-    if (lensLine) out.push({ key: 'lens', title: 'LENS', lines: [lensLine] });
 
-    // File details: "2.84 MB · 2296×4080 · 9MP"
     const fileParts: string[] = [];
     const fileSize = numVal(meta.fileSize);
     const w = numVal(meta.width);
@@ -726,37 +916,38 @@ function PhotoViewer({
       fileParts.push(`${w}×${h}`);
       fileParts.push(`${Math.max(1, Math.round((w * h) / 1e6))}MP`);
     }
-    if (fileParts.length > 0) {
-      out.push({ key: 'details', title: 'FILE DETAILS', lines: [fileParts.join(' · ')] });
-    }
 
-    // Camera settings: "ISO 80 · 27mm · 0.0 EV · F1.8 · 1/100 s"
     const settingParts: string[] = [];
     const iso = numVal(meta.iso);
     if (iso && iso > 0) settingParts.push(`ISO ${Math.round(iso)}`);
     if (focal && focal > 0) settingParts.push(formatFocal(focal));
     const ev = numVal(meta.exposure);
-    if (ev !== null) settingParts.push(`${ev.toFixed(1)} EV`);
+    if (ev !== null) settingParts.push(`${ev.toFixed(1)}ev`);
     const aperture = numVal(meta.aperture);
     if (aperture && aperture > 0) settingParts.push(`F${aperture.toFixed(1)}`);
     const shutter = numVal(meta.exposureTime);
     if (shutter && shutter > 0) settingParts.push(formatShutter(shutter));
-    if (settingParts.length > 0) {
+
+    const cameraLines: string[] = [];
+    if (lensLine) cameraLines.push(lensLine);
+    if (fileParts.length > 0) cameraLines.push(fileParts.join(' | '));
+    if (settingParts.length > 0) cameraLines.push(settingParts.join(' | '));
+
+    if (camera || cameraLines.length > 0) {
       out.push({
-        key: 'settings',
-        title: 'CAMERA SETTINGS',
-        lines: [settingParts.join(' · ')],
+        key: 'device-camera',
+        heading: camera,
+        lines: cameraLines,
       });
     }
 
-    // Location: only when the file actually has GPS.
+    // Group 3: Location (only when GPS is present)
     const lat = numVal(meta.gpsLat);
     const lon = numVal(meta.gpsLon);
     if (lat !== null && lon !== null && (lat !== 0 || lon !== 0)) {
       const address = strVal(meta.gpsAddress) ?? `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
       out.push({
         key: 'location',
-        title: 'LOCATION',
         lines: [address],
         map: { lat, lon },
       });
@@ -765,18 +956,20 @@ function PhotoViewer({
     return out;
   }, [meta]);
 
-  const currentTags = (currentPhoto && photoTags[currentPhoto.id]) || [];
+  const currentFaces = useMemo(
+    () => (currentPhoto && getFacesForPhoto ? getFacesForPhoto(currentPhoto.id) : []),
+    [currentPhoto, getFacesForPhoto]
+  );
 
-  const commitTag = useCallback(() => {
-    const v = tagDraft.trim();
-    const photo = latest.current.photos[latest.current.currentIndex];
-    if (!v || !photo) return;
-    setPhotoTags(prev => ({
-      ...prev,
-      [photo.id]: [...(prev[photo.id] || []), v],
-    }));
-    setTagDraft('');
-  }, [tagDraft]);
+  const prevPhoto = currentIndex > 0 ? photos[currentIndex - 1] : null;
+  const nextPhoto = currentIndex < photos.length - 1 ? photos[currentIndex + 1] : null;
+
+  useEffect(() => {
+    const prevUri = prevPhoto?.mediaType === 'video' ? prevPhoto.thumbUri : prevPhoto?.uri;
+    const nextUri = nextPhoto?.mediaType === 'video' ? nextPhoto.thumbUri : nextPhoto?.uri;
+    if (prevUri) Image.prefetch(prevUri).catch(() => {});
+    if (nextUri) Image.prefetch(nextUri).catch(() => {});
+  }, [prevPhoto?.uri, prevPhoto?.thumbUri, prevPhoto?.mediaType, nextPhoto?.uri, nextPhoto?.thumbUri, nextPhoto?.mediaType]);
 
   const chromeHidden = showingMetadata;
 
@@ -784,64 +977,198 @@ function PhotoViewer({
 
   return (
     <View style={[StyleSheet.absoluteFillObject, styles.wrapper]}>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          StyleSheet.absoluteFillObject,
+          styles.backdrop,
+          { opacity: backdropOpacity },
+        ]}
+      />
       {/* Photo + chrome ------------------------------------------------- */}
       <View
         style={styles.photoArea}
         pointerEvents="box-none"
         {...photoPan.panHandlers}
+        {...(Platform.OS === 'web'
+          ? ({
+              onWheel: (e: any) => {
+                if (
+                  !showingMetadata &&
+                  scaleRef.current <= 1.05 &&
+                  Math.abs(e?.deltaX) > Math.abs(e?.deltaY) &&
+                  Math.abs(e?.deltaX) > 20
+                ) {
+                  const now = Date.now();
+                  if (now - wheelCooldownRef.current > 280) {
+                    wheelCooldownRef.current = now;
+                    goTo(currentIndex + (e.deltaX > 0 ? 1 : -1), true);
+                  }
+                  return;
+                }
+                if (e?.deltaY > 25 && !showingMetadata) {
+                  openMetadata();
+                } else if (e?.deltaY < -25 && showingMetadata) {
+                  closeMetadata();
+                } else if (
+                  e?.deltaY < -35 &&
+                  !showingMetadata &&
+                  scaleRef.current <= 1.05
+                ) {
+                  closeViewerAnimated();
+                }
+              },
+            } as any)
+          : {})}
       >
-        <Animated.Image
-          source={{ uri: currentPhoto.uri }}
+        <Animated.View
           style={{
-            width: '100%',
+            width: pageWidth,
             height: '100%',
-            transform: [
-              { translateX: photoTX },
-              { translateY: photoTY },
-              { scale: photoScale },
-            ],
+            transform: [{ translateX: carouselX }],
           }}
-          resizeMode="contain"
-          fadeDuration={0}
-          accessibilityLabel="Photo"
-          accessible
-        />
-
-        {/* Top bar: back (left), three-dot overflow menu (right) */}
-        <Animated.View
-          style={[
-            styles.topBar,
-            { opacity: chromeOpacity, paddingTop: insets.top + 8 },
-          ]}
-          pointerEvents={chromeHidden ? 'none' : 'box-none'}
         >
-          <TouchableOpacity
-            style={styles.topButton}
-            activeOpacity={0.7}
-            onPress={onClose}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            accessibilityLabel="Back"
-            accessibilityRole="button"
+          {prevPhoto && (
+            <Animated.Image
+              key={`prev-${prevPhoto.id}`}
+              source={{
+                uri:
+                  prevPhoto.mediaType === 'video'
+                    ? prevPhoto.thumbUri || prevPhoto.uri
+                    : prevPhoto.uri,
+              }}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: -pageStep,
+                width: pageWidth,
+                height: '100%',
+                opacity: sideOpacity,
+              }}
+              resizeMode="contain"
+              fadeDuration={0}
+            />
+          )}
+          <Animated.View
+            style={{
+              width: pageWidth,
+              height: '100%',
+              transform: [{ translateY: dismissY }, { scale: dismissScale }],
+            }}
           >
-            <IconBack size={22} color="#ffffff" strokeWidth={2.2} />
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.topButton}
-            activeOpacity={0.7}
-            onPress={() => setMenuOpen(v => !v)}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            accessibilityLabel="More options"
-            accessibilityRole="button"
-          >
-            <IconMoreVertical size={22} color="#ffffff" />
-          </TouchableOpacity>
+            {currentPhoto.mediaType === 'video' && Platform.OS === 'web' ? (
+              <View style={styles.videoContainer}>
+                {React.createElement('video', {
+                  key: `vid-${currentPhoto.id}`,
+                  src: currentPhoto.uri,
+                  poster: currentPhoto.thumbUri,
+                  controls: true,
+                  playsInline: true,
+                  style: {
+                    width: '100%',
+                    height: '100%',
+                    maxHeight: '100%',
+                    objectFit: 'contain',
+                  },
+                })}
+              </View>
+            ) : currentPhoto.mediaType === 'video' ? (
+              <View style={styles.videoContainer}>
+                <Image
+                  key={`curr-vid-${currentPhoto.id}`}
+                  source={{ uri: currentPhoto.thumbUri || currentPhoto.uri }}
+                  style={{ width: pageWidth, height: '100%' }}
+                  resizeMode="contain"
+                  fadeDuration={0}
+                />
+                <TouchableOpacity
+                  style={styles.videoPlayOverlayBtn}
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    Linking.openURL(currentPhoto.uri).catch(() => {});
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Play video"
+                >
+                  <View style={styles.videoPlayOverlayTri} />
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <Animated.Image
+                key={`curr-${currentPhoto.id}`}
+                source={{ uri: currentPhoto.uri }}
+                style={{
+                  width: pageWidth,
+                  height: '100%',
+                  transform: [
+                    { translateX: photoTX },
+                    { translateY: photoTY },
+                    { scale: photoScale },
+                  ],
+                }}
+                resizeMode="contain"
+                fadeDuration={0}
+                accessibilityLabel="Photo"
+                accessible
+              />
+            )}
+          </Animated.View>
+          {nextPhoto && (
+            <Animated.Image
+              key={`next-${nextPhoto.id}`}
+              source={{
+                uri:
+                  nextPhoto.mediaType === 'video'
+                    ? nextPhoto.thumbUri || nextPhoto.uri
+                    : nextPhoto.uri,
+              }}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: pageStep,
+                width: pageWidth,
+                height: '100%',
+                opacity: sideOpacity,
+              }}
+              resizeMode="contain"
+              fadeDuration={0}
+            />
+          )}
         </Animated.View>
+      </View>
 
-        {/* Bottom toolbar: dark rounded pill, 3 icon buttons */}
-        <Animated.View
-          style={[styles.toolbar, { opacity: chromeOpacity }]}
-          pointerEvents={chromeHidden ? 'none' : 'box-none'}
+      {/* Top bar: back (left) */}
+      <Animated.View
+        style={[
+          styles.topBar,
+          { opacity: combinedChromeOpacity, paddingTop: insets.top + 8 },
+        ]}
+        pointerEvents={chromeHidden ? 'none' : 'box-none'}
+      >
+        <TouchableOpacity
+          style={styles.topButton}
+          activeOpacity={0.7}
+          onPress={onClose}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          accessibilityLabel="Back"
+          accessibilityRole="button"
         >
+          <IconBack size={22} color={colors.textPrimary} strokeWidth={2.2} />
+        </TouchableOpacity>
+      </Animated.View>
+
+      {/* Bottom toolbar: identical shape, size, and position as the main navbar */}
+      <Animated.View
+        style={[
+          styles.toolbarWrapper,
+          {
+            bottom: Math.max(Platform.OS === 'ios' ? 28 : 20, insets.bottom + 12),
+            opacity: combinedChromeOpacity,
+          },
+        ]}
+        pointerEvents={chromeHidden ? 'none' : 'box-none'}
+      >
+        <View style={[styles.toolbar, webGlass]}>
           <TouchableOpacity
             style={styles.toolbarButton}
             activeOpacity={0.6}
@@ -858,13 +1185,13 @@ function PhotoViewer({
             accessibilityRole="button"
           >
             <IconHeart
-              size={25}
+              size={20}
               color={
                 favorites && favorites[String(currentPhoto.id)]
-                  ? '#FF3B30'
-                  : '#ffffff'
+                  ? colors.danger
+                  : colors.textMuted
               }
-              strokeWidth={2}
+              strokeWidth={1.8}
               filled={Boolean(favorites && favorites[String(currentPhoto.id)])}
             />
           </TouchableOpacity>
@@ -876,7 +1203,7 @@ function PhotoViewer({
             accessibilityLabel="Share"
             accessibilityRole="button"
           >
-            <IconShare size={23} color="#ffffff" strokeWidth={2} />
+            <IconShare size={20} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.toolbarButton}
@@ -886,32 +1213,10 @@ function PhotoViewer({
             accessibilityLabel="Delete"
             accessibilityRole="button"
           >
-            <IconDelete size={23} color="#ffffff" strokeWidth={2} />
+            <IconDelete size={20} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
-        </Animated.View>
-
-        {/* Overflow menu */}
-        {menuOpen && (
-          <TouchableOpacity
-            style={[styles.menuScrim, { paddingTop: insets.top + 56 }]}
-            activeOpacity={1}
-            onPress={() => setMenuOpen(false)}
-          >
-            <View style={styles.menuCard}>
-              <TouchableOpacity
-                style={styles.menuItem}
-                activeOpacity={0.7}
-                onPress={() => {
-                  setMenuOpen(false);
-                  openMetadata();
-                }}
-              >
-                <Text style={styles.menuItemText}>Details</Text>
-              </TouchableOpacity>
-            </View>
-          </TouchableOpacity>
-        )}
-      </View>
+        </View>
+      </Animated.View>
 
       {/* Metadata bottom sheet ------------------------------------------- */}
       <Animated.View
@@ -944,54 +1249,104 @@ function PhotoViewer({
           ) : (
             sections.map(section => (
               <View key={section.key} style={styles.metaSection}>
-                <Text style={styles.metaSectionTitle}>{section.title}</Text>
                 {section.map ? (
-                  <MapPreview lat={section.map.lat} lon={section.map.lon} />
+                  <MapPreview
+                    lat={section.map.lat}
+                    lon={section.map.lon}
+                    photoUri={currentPhoto.uri}
+                  />
+                ) : null}
+                {section.heading ? (
+                  <Text style={styles.metaHeading}>{section.heading}</Text>
                 ) : null}
                 {section.lines.map((line, i) => (
                   <Text key={i} style={styles.metaValue}>
-                    {line}
+                    {line.includes(' | ')
+                      ? line.split(' | ').map((part, pIdx, arr) => (
+                          <React.Fragment key={pIdx}>
+                            {part}
+                            {pIdx < arr.length - 1 ? (
+                              <Text style={styles.metaSeparator}>{' | '}</Text>
+                            ) : null}
+                          </React.Fragment>
+                        ))
+                      : line}
                   </Text>
                 ))}
               </View>
             ))
           )}
 
-          {/* Tags */}
-          <View style={styles.metaSection}>
-            <Text style={styles.metaSectionTitle}>TAGS</Text>
-            <View style={styles.tagsRow}>
-              {currentTags.map(t => (
-                <View key={t} style={styles.tagChip}>
-                  <Text style={styles.tagChipText}>{t}</Text>
-                </View>
-              ))}
-              {addingTag ? (
-                <TextInput
-                  style={styles.tagInput}
-                  value={tagDraft}
-                  onChangeText={setTagDraft}
-                  placeholder="Tag name"
-                  placeholderTextColor="#6c7078"
-                  autoFocus
-                  autoCapitalize="words"
-                  returnKeyType="done"
-                  onSubmitEditing={commitTag}
-                  onBlur={() => {
-                    if (!tagDraft.trim()) setAddingTag(false);
-                  }}
-                />
-              ) : (
-                <TouchableOpacity
-                  style={[styles.tagChip, styles.tagAddChip]}
-                  activeOpacity={0.7}
-                  onPress={() => setAddingTag(true)}
-                >
-                  <Text style={styles.tagAddText}>Add tag</Text>
-                </TouchableOpacity>
-              )}
+          {/* People detected in this photo */}
+          {currentFaces.length > 0 && (
+            <View style={styles.metaSection}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.facesRow}
+              >
+                {currentFaces.map(face => {
+                  const isIdentified = Boolean(face.name);
+                  return (
+                    <View key={face.id} style={styles.faceItem}>
+                      <TouchableOpacity
+                        activeOpacity={0.75}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isIdentified ? `Open ${face.name}` : 'Open person group'
+                        }
+                        onPress={() => onOpenPerson?.(face)}
+                      >
+                        <View
+                          style={[
+                            styles.faceAvatarWrap,
+                            !isIdentified && styles.faceAvatarUnlabeled,
+                          ]}
+                        >
+                          {face.thumbUri ? (
+                            <Image
+                              source={{ uri: face.thumbUri }}
+                              style={styles.faceAvatarImg}
+                              resizeMode="cover"
+                              fadeDuration={0}
+                            />
+                          ) : (
+                            <Text style={styles.faceAvatarInitial}>
+                              {face.name ? face.name.charAt(0).toUpperCase() : '?'}
+                            </Text>
+                          )}
+                        </View>
+                      </TouchableOpacity>
+                      {face.name ? (
+                        <TouchableOpacity
+                          activeOpacity={0.75}
+                          onPress={() => onOpenPerson?.(face)}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Open ${face.name}`}
+                        >
+                          <Text style={styles.faceNameText} numberOfLines={1}>
+                            {face.name}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : (
+                        <TouchableOpacity
+                          style={styles.faceUnknownBtn}
+                          activeOpacity={0.75}
+                          hitSlop={{ top: 6, bottom: 8, left: 10, right: 10 }}
+                          onPress={() => onLabelPerson?.(face)}
+                          accessibilityRole="button"
+                          accessibilityLabel="Add name"
+                        >
+                          <Text style={styles.faceUnknownText}>?</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  );
+                })}
+              </ScrollView>
             </View>
-          </View>
+          )}
+
         </ScrollView>
       </Animated.View>
     </View>
@@ -1002,14 +1357,43 @@ export default PhotoViewer;
 
 const styles = StyleSheet.create({
   wrapper: {
-    backgroundColor: '#000000',
+    backgroundColor: colors.transparent,
+  },
+  backdrop: {
+    backgroundColor: colors.bg,
   },
   photoArea: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: '#000000',
+    backgroundColor: colors.transparent,
     justifyContent: 'center',
     alignItems: 'center',
     overflow: 'hidden',
+  },
+  videoContainer: {
+    width: '100%',
+    height: '100%',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  videoPlayOverlayBtn: {
+    position: 'absolute',
+    width: 64,
+    height: 64,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surfaceGlass,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  videoPlayOverlayTri: {
+    width: 0,
+    height: 0,
+    marginLeft: 4,
+    borderTopWidth: 12,
+    borderBottomWidth: 12,
+    borderLeftWidth: 20,
+    borderTopColor: colors.transparent,
+    borderBottomColor: colors.transparent,
+    borderLeftColor: colors.textPrimary,
   },
   topBar: {
     position: 'absolute',
@@ -1019,67 +1403,41 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     paddingTop: 10,
-    paddingHorizontal: 12,
+    paddingHorizontal: spacing.md,
     zIndex: 30,
   },
   topButton: {
     width: 42,
     height: 42,
-    borderRadius: 21,
-    backgroundColor: 'rgba(20, 22, 32, 0.75)',
+    borderRadius: radii.pill,
+    backgroundColor: colors.surfaceGlass,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  toolbar: {
+  toolbarWrapper: {
     position: 'absolute',
-    bottom: 28,
-    alignSelf: 'center',
-    flexDirection: 'row',
+    left: 20,
+    right: 20,
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-    borderRadius: 30,
-    backgroundColor: 'rgba(22, 24, 32, 0.92)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.10)',
     zIndex: 30,
   },
+  toolbar: {
+    width: '100%',
+    maxWidth: 420,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: colors.surfaceGlass,
+    borderWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingHorizontal: 6,
+  },
   toolbarButton: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    flex: 1,
+    height: 44,
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  menuScrim: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 60,
-    paddingTop: 60,
-    paddingHorizontal: 12,
-    alignItems: 'flex-end',
-  },
-  menuCard: {
-    backgroundColor: 'rgba(28, 30, 38, 0.97)',
-    borderRadius: 14,
-    paddingVertical: 4,
-    minWidth: 148,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.4,
-    shadowRadius: 16,
-    elevation: 12,
-  },
-  menuItem: {
-    paddingHorizontal: 18,
-    paddingVertical: 12,
-  },
-  menuItemText: {
-    color: '#ffffff',
-    fontSize: 15,
-    fontWeight: '500',
   },
   panel: {
     position: 'absolute',
@@ -1087,19 +1445,14 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     maxHeight: Math.round(SCREEN_HEIGHT * 0.55),
-    backgroundColor: '#0a0a0b',
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radii.sheet,
+    borderTopRightRadius: radii.sheet,
     paddingTop: 10,
-    paddingHorizontal: 16,
+    paddingHorizontal: spacing.lg,
     paddingBottom: 28,
     overflow: 'hidden',
     zIndex: 40,
-    elevation: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: -6 },
-    shadowOpacity: 0.35,
-    shadowRadius: 14,
   },
   panelGrabber: {
     height: 18,
@@ -1110,7 +1463,7 @@ const styles = StyleSheet.create({
     width: 40,
     height: 4,
     borderRadius: 2,
-    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    backgroundColor: colors.borderStrong,
   },
   panelScroll: {
     flexGrow: 0,
@@ -1118,95 +1471,137 @@ const styles = StyleSheet.create({
   },
   panelContent: {
     paddingTop: 6,
-    paddingBottom: 8,
+    paddingBottom: spacing.sm,
   },
   metaSection: {
-    marginBottom: 20,
+    marginBottom: spacing.lg,
   },
-  metaSectionTitle: {
-    color: '#8e8e93',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 1.2,
-    marginBottom: 8,
+  metaHeading: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.lg,
+    fontWeight: typography.fontWeight.semibold,
+    lineHeight: typography.lineHeight.lg,
+    marginBottom: spacing.xxs,
   },
   metaValue: {
-    color: '#f2f2f7',
-    fontSize: 15,
-    lineHeight: 21,
-    fontWeight: '500',
-    marginBottom: 2,
+    color: colors.textMuted,
+    fontSize: typography.fontSize.sm,
+    lineHeight: 18,
+    fontWeight: typography.fontWeight.regular,
+    marginBottom: spacing.xxs,
+  },
+  metaSeparator: {
+    color: colors.textMuted,
+    opacity: 0.45,
   },
   metaEmptyText: {
-    color: '#8e8e93',
-    fontSize: 14,
+    color: colors.textMuted,
+    fontSize: typography.fontSize.md,
     paddingVertical: 10,
   },
   mapFrame: {
-    borderRadius: 12,
+    borderRadius: radii.md,
     overflow: 'hidden',
-    backgroundColor: '#15171d',
+    backgroundColor: colors.surfaceInset,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
+    borderColor: colors.border,
     marginBottom: 10,
   },
-  mapPin: {
+  mapPhotoMarkerWrap: {
     position: 'absolute',
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    borderWidth: 3,
-    borderColor: '#ffffff',
-    backgroundColor: '#FF3B30',
+    alignItems: 'center',
+  },
+  mapPhotoMarker: {
+    width: 38,
+    height: 38,
+    borderRadius: radii.pill,
+    borderWidth: 2,
+    borderColor: colors.textPrimary,
+    backgroundColor: colors.surface,
+    overflow: 'hidden',
+  },
+  mapPhotoMarkerImg: {
+    width: '100%',
+    height: '100%',
+  },
+  mapPhotoMarkerTail: {
+    width: 0,
+    height: 0,
+    borderLeftWidth: 5,
+    borderRightWidth: 5,
+    borderTopWidth: 6,
+    borderLeftColor: colors.transparent,
+    borderRightColor: colors.transparent,
+    borderTopColor: colors.textPrimary,
+    marginTop: -1,
   },
   mapAttribution: {
     position: 'absolute',
     right: 5,
     bottom: 4,
-    fontSize: 9,
-    color: 'rgba(255, 255, 255, 0.8)',
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
-    paddingHorizontal: 4,
+    fontSize: typography.fontSize.xs,
+    color: colors.textPrimary,
+    backgroundColor: colors.overlayScrim,
+    paddingHorizontal: spacing.xs,
     paddingVertical: 1,
-    borderRadius: 4,
+    borderRadius: radii.xs,
     overflow: 'hidden',
   },
-  tagsRow: {
+  facesRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
+    gap: spacing.lg,
+    paddingVertical: spacing.xs,
+  },
+  faceItem: {
     alignItems: 'center',
+    width: 68,
   },
-  tagChip: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  faceAvatarWrap: {
+    width: 56,
+    height: 56,
+    borderRadius: radii.pill,
+    overflow: 'hidden',
+    backgroundColor: colors.surfaceInset,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: spacing.xs,
   },
-  tagChipText: {
-    color: '#e5e5ea',
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  tagAddChip: {
-    backgroundColor: 'transparent',
-    borderColor: 'rgba(255, 255, 255, 0.28)',
+  faceAvatarUnlabeled: {
     borderStyle: 'dashed',
+    borderColor: colors.borderStrong,
   },
-  tagAddText: {
-    color: '#0A84FF',
-    fontSize: 13,
-    fontWeight: '600',
+  faceAvatarImg: {
+    width: '100%',
+    height: '100%',
   },
-  tagInput: {
-    minWidth: 120,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.10)',
-    color: '#ffffff',
-    fontSize: 13,
+  faceAvatarInitial: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.lg,
+    fontWeight: typography.fontWeight.bold,
+  },
+  faceNameText: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.medium,
+    textAlign: 'center',
+  },
+  faceUnknownBtn: {
+    minWidth: 22,
+    height: 22,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surfaceInset,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.xs,
+  },
+  faceUnknownText: {
+    color: colors.textMuted,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.semibold,
+    textAlign: 'center',
   },
 });

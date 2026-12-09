@@ -80,6 +80,9 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   private fun uriFor(id: Double) =
       ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toLong())
 
+  private fun videoUriFor(id: Double) =
+      ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id.toLong())
+
   /** Permission name for the current API level, so JS can request the right one. */
   @ReactMethod
   fun requiredPermission(promise: Promise) {
@@ -110,10 +113,23 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   }
 
   private fun readImageList(): WritableArray {
-    val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     try {
-      val out: WritableArray = Arguments.createArray()
-      val projection =
+      data class MediaRow(
+          val id: Long,
+          val uri: String,
+          val thumbUri: String,
+          val width: Int,
+          val height: Int,
+          val dateTaken: Long,
+          val location: String?,
+          val mediaType: String,
+          val durationMs: Long
+      )
+
+      val rows = ArrayList<MediaRow>(256)
+
+      val imgCollection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+      val imgProjection =
           arrayOf(
               MediaStore.Images.Media._ID,
               MediaStore.Images.Media.WIDTH,
@@ -121,11 +137,10 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
               MediaStore.Images.Media.DATE_TAKEN,
               MediaStore.Images.Media.DATE_MODIFIED,
               MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-      // DATE_TAKEN is null for images without EXIF, so DATE_MODIFIED breaks ties.
       val sort =
-          "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+          "${MediaStore.MediaColumns.DATE_TAKEN} DESC, ${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
       contentResolver
-          .query(collection, projection, null, null, sort)
+          .query(imgCollection, imgProjection, null, null, sort)
           ?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
@@ -135,25 +150,89 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
             val bCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
             while (cursor.moveToNext()) {
               val id = cursor.getLong(idCol)
-              val item: WritableMap = Arguments.createMap()
-              item.putDouble("id", id.toDouble())
-              item.putString("uri", uriFor(id.toDouble()).toString())
-              item.putString("thumbUri", "content://com.app.gallery.thumb/$id")
-              item.putInt("width", cursor.getInt(wCol))
-              item.putInt("height", cursor.getInt(hCol))
-
               val rawDate = if (!cursor.isNull(dCol)) cursor.getLong(dCol) else 0L
               val modDate = if (!cursor.isNull(mCol)) cursor.getLong(mCol) else 0L
               val dateTaken = if (rawDate > 0L) rawDate else (modDate * 1000L)
-              item.putDouble("dateTaken", dateTaken.toDouble())
-
               val bucket = if (!cursor.isNull(bCol)) cursor.getString(bCol) else null
-              if (!bucket.isNullOrEmpty()) {
-                item.putString("location", bucket)
-              }
-              out.pushMap(item)
+              rows.add(
+                  MediaRow(
+                      id = id,
+                      uri = uriFor(id.toDouble()).toString(),
+                      thumbUri = "content://com.app.gallery.thumb/$id",
+                      width = cursor.getInt(wCol),
+                      height = cursor.getInt(hCol),
+                      dateTaken = dateTaken,
+                      location = bucket,
+                      mediaType = "image",
+                      durationMs = 0L))
             }
           }
+
+      val vidCollection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+      val vidProjection =
+          arrayOf(
+              MediaStore.Video.Media._ID,
+              MediaStore.Video.Media.WIDTH,
+              MediaStore.Video.Media.HEIGHT,
+              MediaStore.Video.Media.DATE_TAKEN,
+              MediaStore.Video.Media.DATE_MODIFIED,
+              MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+              MediaStore.Video.Media.DURATION)
+      try {
+        contentResolver
+            .query(vidCollection, vidProjection, null, null, sort)
+            ?.use { cursor ->
+              val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+              val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
+              val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+              val dCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_TAKEN)
+              val mCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+              val bCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+              val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+              while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val rawDate = if (!cursor.isNull(dCol)) cursor.getLong(dCol) else 0L
+                val modDate = if (!cursor.isNull(mCol)) cursor.getLong(mCol) else 0L
+                val dateTaken = if (rawDate > 0L) rawDate else (modDate * 1000L)
+                val bucket = if (!cursor.isNull(bCol)) cursor.getString(bCol) else null
+                val dur = if (!cursor.isNull(durCol)) cursor.getLong(durCol) else 0L
+                rows.add(
+                    MediaRow(
+                        id = id,
+                        uri = videoUriFor(id.toDouble()).toString(),
+                        thumbUri = "content://com.app.gallery.thumb/$id",
+                        width = cursor.getInt(wCol),
+                        height = cursor.getInt(hCol),
+                        dateTaken = dateTaken,
+                        location = bucket,
+                        mediaType = "video",
+                        durationMs = dur))
+              }
+            }
+      } catch (_: SecurityException) {
+        // User may have granted only READ_MEDIA_IMAGES; still return photos cleanly.
+      }
+
+      rows.sortByDescending { it.dateTaken }
+
+      val out: WritableArray = Arguments.createArray()
+      for (r in rows) {
+        val item: WritableMap = Arguments.createMap()
+        item.putDouble("id", r.id.toDouble())
+        item.putString("uri", r.uri)
+        item.putString("thumbUri", r.thumbUri)
+        item.putInt("width", r.width)
+        item.putInt("height", r.height)
+        item.putDouble("dateTaken", r.dateTaken.toDouble())
+        item.putString("mediaType", r.mediaType)
+        if (r.durationMs > 0L) {
+          item.putDouble("durationMs", r.durationMs.toDouble())
+        }
+        if (!r.location.isNullOrEmpty()) {
+          item.putString("location", r.location)
+        }
+        out.pushMap(item)
+      }
       return out
     } catch (e: Exception) {
       // Re-thrown; the listImages wrapper rejects with "list_failed".
@@ -355,7 +434,10 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   @ReactMethod
   fun deletePhoto(id: Double, promise: Promise) {
     try {
-      contentResolver.delete(uriFor(id), null, null)
+      val deleted = contentResolver.delete(uriFor(id), null, null)
+      if (deleted == 0) {
+        contentResolver.delete(videoUriFor(id), null, null)
+      }
       promise.resolve(true)
     } catch (e: Exception) {
       promise.reject("delete_failed", e)
@@ -425,7 +507,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
    */
   private fun readMetadata(id: Double): WritableMap {
     try {
-      val uri = uriFor(id)
+      var uri = uriFor(id)
       val map = Arguments.createMap()
 
       // --- MediaStore: real filename, mime, dimensions, dates -------------
@@ -435,35 +517,46 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       var storeWidth = 0
       var storeHeight = 0
       var storeSize = 0L
-      try {
-        contentResolver
-            .query(
-                uri,
-                arrayOf(
-                    MediaStore.MediaColumns.DISPLAY_NAME,
-                    MediaStore.MediaColumns.SIZE,
-                    MediaStore.Images.Media.DATE_TAKEN,
-                    MediaStore.Images.Media.DATE_MODIFIED,
-                    MediaStore.Images.Media.WIDTH,
-                    MediaStore.Images.Media.HEIGHT),
-                null, null, null)
-            ?.use { c ->
-              if (c.moveToFirst()) {
-                val ni = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                if (ni >= 0 && !c.isNull(ni)) displayName = c.getString(ni)
-                val si = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
-                if (si >= 0 && !c.isNull(si)) storeSize = c.getLong(si)
-                val ti = c.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
-                if (ti >= 0 && !c.isNull(ti)) storeTaken = c.getLong(ti)
-                val mi = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
-                if (mi >= 0 && !c.isNull(mi)) storeModified = c.getLong(mi)
-                val wi = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
-                if (wi >= 0 && !c.isNull(wi)) storeWidth = c.getInt(wi)
-                val hi = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
-                if (hi >= 0 && !c.isNull(hi)) storeHeight = c.getInt(hi)
+      val queryStore = { targetUri: Uri ->
+        var found = false
+        try {
+          contentResolver
+              .query(
+                  targetUri,
+                  arrayOf(
+                      MediaStore.MediaColumns.DISPLAY_NAME,
+                      MediaStore.MediaColumns.SIZE,
+                      MediaStore.MediaColumns.DATE_TAKEN,
+                      MediaStore.MediaColumns.DATE_MODIFIED,
+                      MediaStore.MediaColumns.WIDTH,
+                      MediaStore.MediaColumns.HEIGHT),
+                  null, null, null)
+              ?.use { c ->
+                if (c.moveToFirst()) {
+                  found = true
+                  val ni = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                  if (ni >= 0 && !c.isNull(ni)) displayName = c.getString(ni)
+                  val si = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                  if (si >= 0 && !c.isNull(si)) storeSize = c.getLong(si)
+                  val ti = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+                  if (ti >= 0 && !c.isNull(ti)) storeTaken = c.getLong(ti)
+                  val mi = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                  if (mi >= 0 && !c.isNull(mi)) storeModified = c.getLong(mi)
+                  val wi = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+                  if (wi >= 0 && !c.isNull(wi)) storeWidth = c.getInt(wi)
+                  val hi = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+                  if (hi >= 0 && !c.isNull(hi)) storeHeight = c.getInt(hi)
+                }
               }
-            }
-      } catch (_: Exception) {
+        } catch (_: Exception) {
+        }
+        found
+      }
+      if (!queryStore(uri)) {
+        val vidUri = videoUriFor(id)
+        if (queryStore(vidUri)) {
+          uri = vidUri
+        }
       }
 
       val name = displayName ?: uri.lastPathSegment ?: "unknown"

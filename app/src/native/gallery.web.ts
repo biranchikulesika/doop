@@ -6,9 +6,13 @@
 export type GalleryImage = {
   id: number;
   uri: string;
+  thumbUri?: string;
   width: number;
   height: number;
   dateTaken: number;
+  location?: string;
+  mediaType?: 'image' | 'video';
+  durationMs?: number;
 };
 
 export type DecodedImage = {
@@ -36,16 +40,93 @@ export const GalleryNative = {
   requestPermission: async (): Promise<boolean> => true,
 
   listImages: async (): Promise<GalleryImage[]> => {
-    return [
-      { id: 1, uri: DEMO_AVATARS["1:0"], width: 1200, height: 1600, dateTaken: Date.now() - 86400000 * 1 },
-      { id: 2, uri: DEMO_AVATARS["2:0"], width: 1200, height: 1600, dateTaken: Date.now() - 86400000 * 3 },
-      { id: 3, uri: DEMO_AVATARS["3:0"], width: 1200, height: 1600, dateTaken: Date.now() - 86400000 * 5 },
-      { id: 4, uri: DEMO_AVATARS["4:0"], width: 1200, height: 1600, dateTaken: Date.now() - 86400000 * 8 },
-      { id: 5, uri: DEMO_AVATARS["5:0"], width: 1200, height: 1600, dateTaken: Date.now() - 86400000 * 12 },
-      { id: 6, uri: DEMO_AVATARS["6:0"], width: 1600, height: 1200, dateTaken: Date.now() - 86400000 * 15 },
-      { id: 7, uri: DEMO_AVATARS["7:0"], width: 1200, height: 1600, dateTaken: Date.now() - 86400000 * 18 },
-      { id: 8, uri: DEMO_AVATARS["8:0"], width: 1600, height: 900, dateTaken: Date.now() - 86400000 * 25 },
+    const now = Date.now();
+    const day = 86400000;
+    const extraSeeds: Array<{ id: number; uri: string; daysAgo: number; w?: number; h?: number }> = [
+      { id: 9, uri: "https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&w=600&q=80", daysAgo: 0, w: 1600, h: 1200 },
+      { id: 10, uri: "https://images.unsplash.com/photo-1469474968028-56623f02e42e?auto=format&fit=crop&w=600&q=80", daysAgo: 0, w: 1600, h: 1200 },
+      { id: 11, uri: "https://images.unsplash.com/photo-1501785888041-af3ef285b470?auto=format&fit=crop&w=600&q=80", daysAgo: 0, w: 1600, h: 1200 },
+      { id: 12, uri: "https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?auto=format&fit=crop&w=600&q=80", daysAgo: 0, w: 1600, h: 1200 },
+      { id: 13, uri: "https://images.unsplash.com/photo-1441974231531-c6227db76b6e?auto=format&fit=crop&w=600&q=80", daysAgo: 1, w: 1600, h: 1200 },
+      { id: 14, uri: "https://images.unsplash.com/photo-1472214103451-9374bd1c798e?auto=format&fit=crop&w=600&q=80", daysAgo: 1, w: 1600, h: 1200 },
+      { id: 15, uri: "https://images.unsplash.com/photo-1426604966848-d7adac402bff?auto=format&fit=crop&w=600&q=80", daysAgo: 2, w: 1600, h: 1200 },
+      { id: 16, uri: "https://images.unsplash.com/photo-1447752875215-b2761acb3c5d?auto=format&fit=crop&w=600&q=80", daysAgo: 2, w: 1600, h: 1200 },
+      { id: 17, uri: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=600&q=80", daysAgo: 2, w: 1600, h: 1200 },
+      { id: 18, uri: "https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1?auto=format&fit=crop&w=600&q=80", daysAgo: 3, w: 1600, h: 1200 },
+      { id: 19, uri: "https://images.unsplash.com/photo-1433086966358-54859d0ed716?auto=format&fit=crop&w=600&q=80", daysAgo: 3, w: 1200, h: 1600 },
+      { id: 20, uri: "https://images.unsplash.com/photo-1518173946687-a4c8892bbd9f?auto=format&fit=crop&w=600&q=80", daysAgo: 5, w: 1200, h: 1600 },
+      { id: 21, uri: "https://images.unsplash.com/photo-1465146344425-f00d5f5c8f07?auto=format&fit=crop&w=600&q=80", daysAgo: 5, w: 1600, h: 1200 },
+      { id: 22, uri: "https://images.unsplash.com/photo-1505765050516-f72dcac9c60e?auto=format&fit=crop&w=600&q=80", daysAgo: 6, w: 1600, h: 1200 },
+      { id: 23, uri: "https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=600&q=80", daysAgo: 8, w: 1600, h: 1200 },
+      { id: 24, uri: "https://images.unsplash.com/photo-1511884642898-4c92249e20b6?auto=format&fit=crop&w=600&q=80", daysAgo: 8, w: 1600, h: 1200 },
+      { id: 25, uri: "https://images.unsplash.com/photo-1502082553048-f009c37129b9?auto=format&fit=crop&w=600&q=80", daysAgo: 10, w: 1600, h: 1200 },
+      { id: 26, uri: "https://images.unsplash.com/photo-1493246507139-91e8fad9978e?auto=format&fit=crop&w=600&q=80", daysAgo: 12, w: 1600, h: 1200 },
+      { id: 27, uri: "https://images.unsplash.com/photo-1510784722466-f2aa9c52fff6?auto=format&fit=crop&w=600&q=80", daysAgo: 12, w: 1600, h: 1200 },
+      { id: 28, uri: "https://images.unsplash.com/photo-1513836279014-a89f7a76ae86?auto=format&fit=crop&w=600&q=80", daysAgo: 14, w: 1200, h: 1600 },
+      { id: 29, uri: "https://images.unsplash.com/photo-1475924156734-496f6cac6ec1?auto=format&fit=crop&w=600&q=80", daysAgo: 15, w: 1600, h: 1200 },
+      { id: 30, uri: "https://images.unsplash.com/photo-1418065460487-3e41a6c84dc5?auto=format&fit=crop&w=600&q=80", daysAgo: 18, w: 1600, h: 1200 },
+      { id: 31, uri: "https://images.unsplash.com/photo-1504608524841-42fe6f032b4b?auto=format&fit=crop&w=600&q=80", daysAgo: 18, w: 1600, h: 1200 },
+      { id: 32, uri: "https://images.unsplash.com/photo-1470252649378-9c29740c9fa8?auto=format&fit=crop&w=600&q=80", daysAgo: 21, w: 1600, h: 1200 },
+      { id: 33, uri: "https://images.unsplash.com/photo-1464822759023-fed622ff2c3b?auto=format&fit=crop&w=600&q=80", daysAgo: 25, w: 1600, h: 1200 },
+      { id: 34, uri: "https://images.unsplash.com/photo-1506748686214-e9df14d4d9d0?auto=format&fit=crop&w=600&q=80", daysAgo: 25, w: 1600, h: 1200 },
+      { id: 35, uri: "https://images.unsplash.com/photo-1434725039720-aaad6dd32dfe?auto=format&fit=crop&w=600&q=80", daysAgo: 30, w: 1600, h: 1200 },
+      { id: 36, uri: "https://images.unsplash.com/photo-1490730141103-6cac27aaab94?auto=format&fit=crop&w=600&q=80", daysAgo: 35, w: 1600, h: 1200 },
     ];
+
+    const demoVideos: GalleryImage[] = [
+      {
+        id: 101,
+        uri: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
+        thumbUri: "https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=600&q=80",
+        width: 1280,
+        height: 720,
+        dateTaken: now - day * 0 + 3600_000,
+        mediaType: 'video',
+        durationMs: 15_000,
+      },
+      {
+        id: 102,
+        uri: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4",
+        thumbUri: "https://images.unsplash.com/photo-1469474968028-56623f02e42e?auto=format&fit=crop&w=600&q=80",
+        width: 1280,
+        height: 720,
+        dateTaken: now - day * 2 - 1800_000,
+        mediaType: 'video',
+        durationMs: 80_000,
+      },
+      {
+        id: 103,
+        uri: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerFun.mp4",
+        thumbUri: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=600&q=80",
+        width: 1280,
+        height: 720,
+        dateTaken: now - day * 6,
+        mediaType: 'video',
+        durationMs: 60_000,
+      },
+    ];
+
+    const base: GalleryImage[] = [
+      { id: 1, uri: DEMO_AVATARS["1:0"], width: 1200, height: 1600, dateTaken: now - day * 1, mediaType: 'image' },
+      { id: 2, uri: DEMO_AVATARS["2:0"], width: 1200, height: 1600, dateTaken: now - day * 3, mediaType: 'image' },
+      { id: 3, uri: DEMO_AVATARS["3:0"], width: 1200, height: 1600, dateTaken: now - day * 5, mediaType: 'image' },
+      { id: 4, uri: DEMO_AVATARS["4:0"], width: 1200, height: 1600, dateTaken: now - day * 8, mediaType: 'image' },
+      { id: 5, uri: DEMO_AVATARS["5:0"], width: 1200, height: 1600, dateTaken: now - day * 12, mediaType: 'image' },
+      { id: 6, uri: DEMO_AVATARS["6:0"], width: 1600, height: 1200, dateTaken: now - day * 15, mediaType: 'image' },
+      { id: 7, uri: DEMO_AVATARS["7:0"], width: 1200, height: 1600, dateTaken: now - day * 18, mediaType: 'image' },
+      { id: 8, uri: DEMO_AVATARS["8:0"], width: 1600, height: 900, dateTaken: now - day * 25, mediaType: 'image' },
+      ...extraSeeds.map(s => ({
+        id: s.id,
+        uri: s.uri,
+        width: s.w ?? 1200,
+        height: s.h ?? 1200,
+        dateTaken: now - day * s.daysAgo,
+        mediaType: 'image' as const,
+      })),
+      ...demoVideos,
+    ];
+
+    return base.sort((a, b) => b.dateTaken - a.dateTaken);
   },
 
   decodeImage: async (_id: number, _maxEdge: number = DECODE_MAX_EDGE): Promise<DecodedImage> => {
@@ -157,8 +238,36 @@ export const GalleryNative = {
 
   getModelPath: async (name: string): Promise<string> => name,
 
-  // Web stubs: the photo viewer calls these; browser preview has no native module.
-  getMetadata: async (_id: number): Promise<Record<string, unknown>> => ({}),
+  // Web metadata mock for browser preview
+  getMetadata: async (id: number): Promise<Record<string, unknown>> => {
+    const now = Date.now();
+    const day = 86400000;
+    const isEven = id % 2 === 0;
+    const hasGps = id % 3 !== 0;
+    return {
+      name: `IMG_${20261200 + id}.jpg`,
+      path: `/Internal storage/DCIM/Camera/IMG_${20261200 + id}.jpg`,
+      dateTimeMs: now - day * (id % 15),
+      cameraMake: 'Samsung',
+      cameraModel: isEven ? 'Galaxy S24 Ultra' : 'Galaxy S23',
+      lens: isEven ? 'Wide Camera' : 'Main Camera',
+      focalLength: isEven ? 24 : 23,
+      fileSize: 2_840_000 + (id * 173_000) % 2_400_000,
+      width: isEven ? 4000 : 3000,
+      height: isEven ? 3000 : 4000,
+      iso: isEven ? 80 : 125,
+      exposure: 0,
+      aperture: isEven ? 1.7 : 1.8,
+      exposureTime: isEven ? 0.01 : 0.008,
+      ...(hasGps
+        ? {
+            gpsLat: 20.2961 + (id % 5) * 0.004,
+            gpsLon: 85.8245 + (id % 4) * 0.004,
+            gpsAddress: 'Bhubaneswar, Odisha, India',
+          }
+        : {}),
+    };
+  },
   sharePhoto: async (_mimeType: string, _uri: string): Promise<void> => {},
   deletePhoto: async (_id: number): Promise<boolean> => true,
 };
