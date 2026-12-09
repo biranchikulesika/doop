@@ -10,5 +10,5 @@ class GalleryPackage : ReactPackage {
       listOf(GalleryModule(reactContext))
 
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
-      emptyList()
+      listOf(GalleryVideoViewManager())
 }

@@ -23,12 +23,15 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlin.math.sqrt
 
 /**
  * Gallery access for the on-device face indexer.
@@ -101,6 +104,72 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
    * per row takes long enough that doing it on the default queue would stall
    * every UI-triggered native call behind it.
    */
+  /**
+   * Fast MediaStore fingerprint (`imgCount:imgMaxMod:vidCount:vidMaxMod`) so
+   * JS can skip full MediaStore scans on resume / periodic ticks when unchanged.
+   */
+  @ReactMethod
+  fun getMediaFingerprint(promise: Promise) {
+    executor.execute {
+      try {
+        fun stats(uri: Uri): Pair<Long, Long> {
+          var cnt = 0L
+          var maxMod = 0L
+          try {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DATE_MODIFIED),
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")?.use { c ->
+              cnt = c.count.toLong()
+              if (c.moveToFirst() && !c.isNull(0)) {
+                maxMod = c.getLong(0)
+              }
+            }
+          } catch (_: SecurityException) {
+          }
+          return cnt to maxMod
+        }
+        val (ic, im) = stats(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        val (vc, vm) = stats(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        promise.resolve("$ic:$im:$vc:$vm")
+      } catch (e: Exception) {
+        promise.reject("fingerprint_failed", e)
+      }
+    }
+  }
+
+  /**
+   * Paginated media listing (`{ items, hasMore }`) so the first screenful
+   * reaches JS in tens of milliseconds without waiting for 10,000+ rows.
+   */
+  @ReactMethod
+  fun listImagesPage(limit: Int, offset: Int, promise: Promise) {
+    executor.execute {
+      try {
+        val safeLimit = limit.coerceIn(1, 1000)
+        val safeOffset = offset.coerceAtLeast(0)
+        val fetchCap = safeOffset + safeLimit + 1
+        val allRows = readImageRows(maxPerCollection = fetchCap)
+        val end = minOf(allRows.size, safeOffset + safeLimit)
+        val hasMore = allRows.size > safeOffset + safeLimit
+        val out: WritableArray = Arguments.createArray()
+        if (safeOffset < end) {
+          for (i in safeOffset until end) {
+            out.pushMap(rowToMap(allRows[i]))
+          }
+        }
+        val res = Arguments.createMap()
+        res.putArray("items", out)
+        res.putBoolean("hasMore", hasMore)
+        promise.resolve(res)
+      } catch (e: Exception) {
+        promise.reject("list_page_failed", e)
+      }
+    }
+  }
+
   @ReactMethod
   fun listImages(promise: Promise) {
     executor.execute {
@@ -112,126 +181,138 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     }
   }
 
-  private fun readImageList(): WritableArray {
+  private data class MediaRow(
+      val id: Long,
+      val uri: String,
+      val thumbUri: String,
+      val width: Int,
+      val height: Int,
+      val dateTaken: Long,
+      val location: String?,
+      val mediaType: String,
+      val durationMs: Long
+  )
+
+  private fun rowToMap(r: MediaRow): WritableMap {
+    val item: WritableMap = Arguments.createMap()
+    item.putDouble("id", r.id.toDouble())
+    item.putString("uri", r.uri)
+    item.putString("thumbUri", r.thumbUri)
+    item.putInt("width", r.width)
+    item.putInt("height", r.height)
+    item.putDouble("dateTaken", r.dateTaken.toDouble())
+    item.putString("mediaType", r.mediaType)
+    if (r.durationMs > 0L) {
+      item.putDouble("durationMs", r.durationMs.toDouble())
+    }
+    if (!r.location.isNullOrEmpty()) {
+      item.putString("location", r.location)
+    }
+    return item
+  }
+
+  private fun readImageRows(maxPerCollection: Int = Int.MAX_VALUE): List<MediaRow> {
+    val rows = ArrayList<MediaRow>(if (maxPerCollection < 2000) maxPerCollection else 256)
+
+    val imgCollection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    val imgProjection =
+        arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.HEIGHT,
+            MediaStore.Images.Media.DATE_TAKEN,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+    val sort =
+        "${MediaStore.MediaColumns.DATE_TAKEN} DESC, ${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+    contentResolver
+        .query(imgCollection, imgProjection, null, null, sort)
+        ?.use { cursor ->
+          val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+          val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+          val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+          val dCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+          val mCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+          val bCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+          var taken = 0
+          while (cursor.moveToNext() && taken < maxPerCollection) {
+            taken++
+            val id = cursor.getLong(idCol)
+            val rawDate = if (!cursor.isNull(dCol)) cursor.getLong(dCol) else 0L
+            val modDate = if (!cursor.isNull(mCol)) cursor.getLong(mCol) else 0L
+            val dateTaken = if (rawDate > 0L) rawDate else (modDate * 1000L)
+            val bucket = if (!cursor.isNull(bCol)) cursor.getString(bCol) else null
+            rows.add(
+                MediaRow(
+                    id = id,
+                    uri = uriFor(id.toDouble()).toString(),
+                    thumbUri = "content://com.app.gallery.thumb/$id",
+                    width = cursor.getInt(wCol),
+                    height = cursor.getInt(hCol),
+                    dateTaken = dateTaken,
+                    location = bucket,
+                    mediaType = "image",
+                    durationMs = 0L))
+          }
+        }
+
+    val vidCollection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    val vidProjection =
+        arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.WIDTH,
+            MediaStore.Video.Media.HEIGHT,
+            MediaStore.Video.Media.DATE_TAKEN,
+            MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.DURATION)
     try {
-      data class MediaRow(
-          val id: Long,
-          val uri: String,
-          val thumbUri: String,
-          val width: Int,
-          val height: Int,
-          val dateTaken: Long,
-          val location: String?,
-          val mediaType: String,
-          val durationMs: Long
-      )
-
-      val rows = ArrayList<MediaRow>(256)
-
-      val imgCollection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-      val imgProjection =
-          arrayOf(
-              MediaStore.Images.Media._ID,
-              MediaStore.Images.Media.WIDTH,
-              MediaStore.Images.Media.HEIGHT,
-              MediaStore.Images.Media.DATE_TAKEN,
-              MediaStore.Images.Media.DATE_MODIFIED,
-              MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-      val sort =
-          "${MediaStore.MediaColumns.DATE_TAKEN} DESC, ${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
       contentResolver
-          .query(imgCollection, imgProjection, null, null, sort)
+          .query(vidCollection, vidProjection, null, null, sort)
           ?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
-            val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
-            val dCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-            val mCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
-            val bCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            while (cursor.moveToNext()) {
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
+            val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+            val dCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_TAKEN)
+            val mCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+            val bCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+            var taken = 0
+            while (cursor.moveToNext() && taken < maxPerCollection) {
+              taken++
               val id = cursor.getLong(idCol)
               val rawDate = if (!cursor.isNull(dCol)) cursor.getLong(dCol) else 0L
               val modDate = if (!cursor.isNull(mCol)) cursor.getLong(mCol) else 0L
               val dateTaken = if (rawDate > 0L) rawDate else (modDate * 1000L)
               val bucket = if (!cursor.isNull(bCol)) cursor.getString(bCol) else null
+              val dur = if (!cursor.isNull(durCol)) cursor.getLong(durCol) else 0L
               rows.add(
                   MediaRow(
                       id = id,
-                      uri = uriFor(id.toDouble()).toString(),
+                      uri = videoUriFor(id.toDouble()).toString(),
                       thumbUri = "content://com.app.gallery.thumb/$id",
                       width = cursor.getInt(wCol),
                       height = cursor.getInt(hCol),
                       dateTaken = dateTaken,
                       location = bucket,
-                      mediaType = "image",
-                      durationMs = 0L))
+                      mediaType = "video",
+                      durationMs = dur))
             }
           }
+    } catch (_: SecurityException) {
+      // User may have granted only READ_MEDIA_IMAGES; still return photos cleanly.
+    }
 
-      val vidCollection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-      val vidProjection =
-          arrayOf(
-              MediaStore.Video.Media._ID,
-              MediaStore.Video.Media.WIDTH,
-              MediaStore.Video.Media.HEIGHT,
-              MediaStore.Video.Media.DATE_TAKEN,
-              MediaStore.Video.Media.DATE_MODIFIED,
-              MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-              MediaStore.Video.Media.DURATION)
-      try {
-        contentResolver
-            .query(vidCollection, vidProjection, null, null, sort)
-            ?.use { cursor ->
-              val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-              val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
-              val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
-              val dCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_TAKEN)
-              val mCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
-              val bCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
-              val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
-              while (cursor.moveToNext()) {
-                val id = cursor.getLong(idCol)
-                val rawDate = if (!cursor.isNull(dCol)) cursor.getLong(dCol) else 0L
-                val modDate = if (!cursor.isNull(mCol)) cursor.getLong(mCol) else 0L
-                val dateTaken = if (rawDate > 0L) rawDate else (modDate * 1000L)
-                val bucket = if (!cursor.isNull(bCol)) cursor.getString(bCol) else null
-                val dur = if (!cursor.isNull(durCol)) cursor.getLong(durCol) else 0L
-                rows.add(
-                    MediaRow(
-                        id = id,
-                        uri = videoUriFor(id.toDouble()).toString(),
-                        thumbUri = "content://com.app.gallery.thumb/$id",
-                        width = cursor.getInt(wCol),
-                        height = cursor.getInt(hCol),
-                        dateTaken = dateTaken,
-                        location = bucket,
-                        mediaType = "video",
-                        durationMs = dur))
-              }
-            }
-      } catch (_: SecurityException) {
-        // User may have granted only READ_MEDIA_IMAGES; still return photos cleanly.
-      }
+    rows.sortByDescending { it.dateTaken }
+    return rows
+  }
 
-      rows.sortByDescending { it.dateTaken }
-
+  private fun readImageList(): WritableArray {
+    try {
+      val rows = readImageRows()
       val out: WritableArray = Arguments.createArray()
       for (r in rows) {
-        val item: WritableMap = Arguments.createMap()
-        item.putDouble("id", r.id.toDouble())
-        item.putString("uri", r.uri)
-        item.putString("thumbUri", r.thumbUri)
-        item.putInt("width", r.width)
-        item.putInt("height", r.height)
-        item.putDouble("dateTaken", r.dateTaken.toDouble())
-        item.putString("mediaType", r.mediaType)
-        if (r.durationMs > 0L) {
-          item.putDouble("durationMs", r.durationMs.toDouble())
-        }
-        if (!r.location.isNullOrEmpty()) {
-          item.putString("location", r.location)
-        }
-        out.pushMap(item)
+        out.pushMap(rowToMap(r))
       }
       return out
     } catch (e: Exception) {
@@ -882,6 +963,213 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     } catch (e: Exception) {
       // Re-thrown; the cropThumbnail wrapper rejects with "crop_failed".
       throw e
+    }
+  }
+
+  /**
+   * Cosine-distance average-linkage clustering on [executor] so large libraries
+   * complete in ~1s natively without blocking the Hermes JS thread.
+   */
+  @ReactMethod
+  fun clusterEmbeddings(
+      b64Float32: String,
+      n: Int,
+      dim: Int,
+      threshold: Double,
+      promise: Promise,
+  ) {
+    executor.execute {
+      try {
+        if (n <= 0) {
+          promise.resolve(Arguments.createArray())
+          return@execute
+        }
+        if (n == 1) {
+          val out = Arguments.createArray()
+          val single = Arguments.createArray()
+          single.pushInt(0)
+          out.pushArray(single)
+          promise.resolve(out)
+          return@execute
+        }
+
+        val bytes = Base64.decode(b64Float32, Base64.DEFAULT)
+        val floats = FloatArray(n * dim)
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(floats)
+
+        val invNorm = FloatArray(n)
+        for (i in 0 until n) {
+          val off = i * dim
+          var sumSq = 0f
+          for (k in 0 until dim) {
+            val v = floats[off + k]
+            sumSq += v * v
+          }
+          invNorm[i] = if (sumSq > 0f) (1.0 / sqrt(sumSq.toDouble())).toFloat() else 0f
+        }
+
+        val halfSizeLong = n.toLong() * (n - 1) / 2
+        if (halfSizeLong > Int.MAX_VALUE) {
+          promise.reject("cluster_too_large", "Face count $n exceeds matrix capacity")
+          return@execute
+        }
+        val rowStart = IntArray(n)
+        var acc = 0
+        for (i in 0 until n) {
+          rowStart[i] = acc
+          acc += n - 1 - i
+        }
+        val dist = FloatArray(halfSizeLong.toInt())
+
+        for (i in 0 until n) {
+          val base = rowStart[i]
+          val offI = i * dim
+          val invI = invNorm[i]
+          for (j in i + 1 until n) {
+            val offJ = j * dim
+            var dot = 0f
+            for (k in 0 until dim) {
+              dot += floats[offI + k] * floats[offJ + k]
+            }
+            val cosDist = if (invI == 0f || invNorm[j] == 0f) 1f else 1f - dot * invI * invNorm[j]
+            dist[base + (j - i - 1)] = cosDist
+          }
+        }
+
+        fun getDist(i: Int, j: Int): Float =
+            if (i < j) dist[rowStart[i] + (j - i - 1)] else dist[rowStart[j] + (i - j - 1)]
+
+        fun setDist(i: Int, j: Int, v: Float) {
+          if (i < j) dist[rowStart[i] + (j - i - 1)] = v
+          else dist[rowStart[j] + (i - j - 1)] = v
+        }
+
+        val alive = IntArray(n) { it }
+        var aliveCount = n
+        val members = Array(n) { i -> ArrayList<Int>(1).apply { add(i) } }
+        val size = IntArray(n) { 1 }
+        val nearest = IntArray(n)
+        val nearestDist = FloatArray(n)
+
+        for (i in 0 until n) {
+          var bestD = Float.POSITIVE_INFINITY
+          var bestJ = -1
+          for (j in 0 until n) {
+            if (i == j) continue
+            val d = getDist(i, j)
+            if (d < bestD) {
+              bestD = d
+              bestJ = j
+            }
+          }
+          nearest[i] = bestJ
+          nearestDist[i] = bestD
+        }
+
+        val threshF = threshold.toFloat()
+        while (aliveCount > 1) {
+          var best = Float.POSITIVE_INFINITY
+          var bi = -1
+          var bj = -1
+          for (k in 0 until aliveCount) {
+            val u = alive[k]
+            if (nearestDist[u] < best) {
+              best = nearestDist[u]
+              bi = u
+              bj = nearest[u]
+            }
+          }
+          if (best > threshF || bi == -1) break
+
+          val a = if (bi < bj) bi else bj
+          val b = if (bi < bj) bj else bi
+          val sa = size[a].toFloat()
+          val sb = size[b].toFloat()
+          val totalSize = size[a] + size[b]
+          val totalF = totalSize.toFloat()
+
+          for (k in 0 until aliveCount) {
+            val other = alive[k]
+            if (other == a || other == b) continue
+            val d = (sa * getDist(a, other) + sb * getDist(b, other)) / totalF
+            setDist(a, other, d)
+          }
+
+          members[a].addAll(members[b])
+          size[a] = totalSize
+
+          var bIdx = -1
+          for (k in 0 until aliveCount) {
+            if (alive[k] == b) {
+              bIdx = k
+              break
+            }
+          }
+          alive[bIdx] = alive[aliveCount - 1]
+          aliveCount--
+
+          var bestAD = Float.POSITIVE_INFINITY
+          var bestAJ = -1
+          for (k in 0 until aliveCount) {
+            val other = alive[k]
+            if (other == a) continue
+            val d = getDist(a, other)
+            if (d < bestAD) {
+              bestAD = d
+              bestAJ = other
+            }
+          }
+          nearest[a] = bestAJ
+          nearestDist[a] = bestAD
+
+          for (k in 0 until aliveCount) {
+            val other = alive[k]
+            if (other == a) continue
+            if (nearest[other] == a || nearest[other] == b) {
+              var bestOD = Float.POSITIVE_INFINITY
+              var bestOJ = -1
+              for (l in 0 until aliveCount) {
+                val cand = alive[l]
+                if (cand == other) continue
+                val d = getDist(other, cand)
+                if (d < bestOD) {
+                  bestOD = d
+                  bestOJ = cand
+                }
+              }
+              nearest[other] = bestOJ
+              nearestDist[other] = bestOD
+            } else {
+              val d = getDist(other, a)
+              if (d < nearestDist[other]) {
+                nearestDist[other] = d
+                nearest[other] = a
+              }
+            }
+          }
+        }
+
+        val clusters = ArrayList<IntArray>(aliveCount)
+        for (k in 0 until aliveCount) {
+          val arr = members[alive[k]].toIntArray()
+          arr.sort()
+          clusters.add(arr)
+        }
+        clusters.sortWith { p, q ->
+          val sizeCmp = q.size.compareTo(p.size)
+          if (sizeCmp != 0) sizeCmp else p[0].compareTo(q[0])
+        }
+
+        val out = Arguments.createArray()
+        for (c in clusters) {
+          val sub = Arguments.createArray()
+          for (idx in c) sub.pushInt(idx)
+          out.pushArray(sub)
+        }
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("cluster_failed", e.message, e)
+      }
     }
   }
 }

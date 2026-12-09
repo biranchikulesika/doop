@@ -14,6 +14,7 @@ import {
   KeyboardAvoidingView,
   LayoutAnimation,
   Modal,
+  PanResponder,
   Platform,
   ScrollView,
   StatusBar,
@@ -32,6 +33,7 @@ import {
 } from 'react-native-safe-area-context';
 
 import { GalleryNative, type GalleryImage, type DecodedImage } from './src/native/gallery';
+import { releaseSessions } from './src/ml/ort';
 import { type ViewerFacePerson } from './src/components/PhotoViewer';
 const PhotoViewer = React.lazy(() => import('./src/components/PhotoViewer'));
 const idKeyExtractor = (item: { id: string }) => item.id;
@@ -39,6 +41,7 @@ import { colors, radii, spacing, typography, webGlass } from './src/theme/tokens
 import { Dialog } from './src/ui';
 import {
   ensureClusters,
+  findAmbiguousPair,
   forgetImages,
   indexNewImages,
   invalidateClusterCache,
@@ -46,7 +49,9 @@ import {
   maybeReclusterExact,
   namePerson,
   people,
+  resolvePersonMatch,
   staleImageIds,
+  type MergeVerdict,
   type Person,
   type Persisted,
 } from './src/index/galleryIndex';
@@ -94,6 +99,7 @@ type GallerySectionHeaderItem = {
   title: string;
   subtitle?: string;
   count: number;
+  timestamp?: number;
 };
 
 type GallerySectionRowItem = {
@@ -126,22 +132,69 @@ const FULL_MONTH_NAMES = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
+const SHORT_MONTH_NAMES = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+function formatScrubberLabel(
+  ts: number | undefined,
+  fallbackTitle: string,
+  granularity: DateGranularity,
+): string {
+  if (!ts || ts <= 0) return fallbackTitle;
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return fallbackTitle;
+  const nowYear = new Date().getFullYear();
+  const yr = d.getFullYear();
+  const mo = d.getMonth();
+  const dt = d.getDate();
+
+  if (granularity === 'year') {
+    return String(yr);
+  }
+  if (granularity === 'month') {
+    return `${FULL_MONTH_NAMES[mo]} ${yr}`;
+  }
+  if (granularity === 'week') {
+    const dow = (d.getDay() + 6) % 7;
+    const ws = new Date(yr, mo, dt - dow);
+    const we = new Date(ws.getFullYear(), ws.getMonth(), ws.getDate() + 6);
+    if (ws.getFullYear() !== we.getFullYear()) {
+      return `${ws.getDate()} ${SHORT_MONTH_NAMES[ws.getMonth()]} ${ws.getFullYear()} – ${we.getDate()} ${SHORT_MONTH_NAMES[we.getMonth()]} ${we.getFullYear()}`;
+    }
+    if (ws.getMonth() === we.getMonth()) {
+      return ws.getFullYear() === nowYear
+        ? `${ws.getDate()} – ${we.getDate()} ${MONTH_NAMES[ws.getMonth()]}`
+        : `${ws.getDate()} – ${we.getDate()} ${SHORT_MONTH_NAMES[ws.getMonth()]} ${ws.getFullYear()}`;
+    }
+    return ws.getFullYear() === nowYear
+      ? `${ws.getDate()} ${SHORT_MONTH_NAMES[ws.getMonth()]} – ${we.getDate()} ${SHORT_MONTH_NAMES[we.getMonth()]}`
+      : `${ws.getDate()} ${SHORT_MONTH_NAMES[ws.getMonth()]} – ${we.getDate()} ${SHORT_MONTH_NAMES[we.getMonth()]} ${ws.getFullYear()}`;
+  }
+  return yr === nowYear
+    ? `${dt} ${MONTH_NAMES[mo]}`
+    : `${dt} ${SHORT_MONTH_NAMES[mo]} ${yr}`;
+}
+
 function groupPhotosByDate(
   photos: PhotoItem[],
   columns: number,
   granularity: DateGranularity = 'day',
-  containerWidth: number = SCREEN_WIDTH
+  containerWidth: number = SCREEN_WIDTH,
+  alreadySorted: boolean = false
 ): GallerySectionItem[] {
   if (!photos || photos.length === 0) return [];
 
-  // Sort photos newest first by dateTaken.
-  // If dateTaken is missing or equal, sort by id descending.
-  const sorted = [...photos].sort((a, b) => {
-    const da = a.dateTaken || 0;
-    const db = b.dateTaken || 0;
-    if (db !== da) return db - da;
-    return b.id - a.id;
-  });
+  // Sort photos newest first by dateTaken unless caller already sorted.
+  const sorted = alreadySorted
+    ? photos
+    : [...photos].sort((a, b) => {
+        const da = a.dateTaken || 0;
+        const db = b.dateTaken || 0;
+        if (db !== da) return db - da;
+        return b.id - a.id;
+      });
 
   const now = new Date();
   const nowYear = now.getFullYear();
@@ -262,6 +315,7 @@ function groupPhotosByDate(
       title,
       subtitle,
       count: g.photos.length,
+      timestamp: g.timestamp,
     });
 
     // Chunk photos into rows.
@@ -442,7 +496,6 @@ const GalleryPhotoRow = React.memo(function GalleryPhotoRow({
               style={styles.pictureImage}
               fadeDuration={0}
               resizeMode="cover"
-              resizeMethod="scale"
             />
             {photo.mediaType === 'video' && (
               <View style={styles.videoBadge}>
@@ -475,7 +528,6 @@ const PhotoTile = React.memo(function PhotoTile({ item, onPress }: PhotoTileProp
         source={{ uri: item.thumbUri || item.uri }}
         style={styles.pictureImage}
         fadeDuration={0}
-        resizeMethod="scale"
       />
       {item.mediaType === 'video' && (
         <View style={styles.videoBadge}>
@@ -492,6 +544,8 @@ const PhotoTile = React.memo(function PhotoTile({ item, onPress }: PhotoTileProp
 type PersonGridCardProps = {
   item: Person;
   thumb?: string;
+  cardWidth: number;
+  cardHeight: number;
   onSelect: (p: Person) => void;
   onRename: (p: Person) => void;
 };
@@ -499,13 +553,15 @@ type PersonGridCardProps = {
 const PersonGridCard = React.memo(function PersonGridCard({
   item,
   thumb,
+  cardWidth,
+  cardHeight,
   onSelect,
   onRename,
 }: PersonGridCardProps) {
   return (
-    <View style={styles.personGridItem}>
+    <View style={[styles.personGridItem, { width: cardWidth }]}>
       <TouchableOpacity
-        style={styles.avatarContainer}
+        style={[styles.avatarContainer, { width: cardWidth, height: cardHeight }]}
         activeOpacity={0.8}
         onPress={() => onSelect(item)}
       >
@@ -538,29 +594,12 @@ const PersonGridCard = React.memo(function PersonGridCard({
   );
 });
 
-const QuietProgressBar = React.memo(function QuietProgressBar({
-  isScanning,
-  percent,
-  top = 0,
-}: {
-  isScanning: boolean;
-  percent: number;
-  top?: number;
-}) {
-  if (!isScanning || percent <= 0 || percent >= 100) return null;
-  return (
-    <View style={[styles.quietProgressContainer, { top }]}>
-      <View style={styles.progressBarBackground}>
-        <View style={[styles.progressBarFill, { width: `${percent}%` }]} />
-      </View>
-    </View>
-  );
-});
-
 function GalleryMain() {
   const insets = useSafeAreaInsets();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const albumCardWidth = (windowWidth - 32 - 10 * 2) / 3;
+  const personCardWidth = Math.floor((windowWidth - 24 - 10 * 2) / 3);
+  const personCardHeight = Math.round(personCardWidth * (4 / 3));
   const topInset = Math.max(
     insets.top,
     Platform.OS === 'android' ? (StatusBar.currentHeight || 44) : 0
@@ -594,6 +633,10 @@ function GalleryMain() {
   const stopIndexingRef = useRef(false);
   const isIndexingRunningRef = useRef(false);
   const resumeNeededRef = useRef(false);
+  const galleryPhotosRef = useRef<GalleryImage[]>([]);
+  const lastMediaFingerprintRef = useRef<string | null>(null);
+  const isScrollingRef = useRef(false);
+  const deferredAiStateRef = useRef<Persisted | null>(null);
   // Throttle for the scanning indicator: one setState per photo over a
   // 6000-photo pass is hundreds of renders a minute of pure progress-bar churn.
   const lastProgressAtRef = useRef(0);
@@ -771,6 +814,7 @@ function GalleryMain() {
   const [gridZoomIndex, setGridZoomIndex] = useState<number>(2);
   const [isPinchingGrid, setIsPinchingGrid] = useState(false);
   const pinchGridRef = useRef({ active: false, startDist: 0, wheelCooldown: 0 });
+  const gridPinchOpacity = useRef(new Animated.Value(1)).current;
 
   const picturesColumns = GRID_ZOOM_LEVELS[gridZoomIndex];
   const picturesGranularity: DateGranularity =
@@ -786,15 +830,23 @@ function GalleryMain() {
     return (w - GRID_GAP * (picturesColumns - 1)) / picturesColumns;
   }, [winWidth, picturesColumns]);
 
-  const stepGridZoom = useCallback((delta: -1 | 1) => {
-    setGridZoomIndex(prev => {
-      const next = Math.max(0, Math.min(GRID_ZOOM_LEVELS.length - 1, prev + delta));
-      if (next !== prev && Platform.OS !== 'web') {
-        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-      }
-      return next;
-    });
-  }, []);
+  const stepGridZoom = useCallback(
+    (delta: -1 | 1) => {
+      setGridZoomIndex(prev => {
+        const next = Math.max(0, Math.min(GRID_ZOOM_LEVELS.length - 1, prev + delta));
+        if (next !== prev) {
+          gridPinchOpacity.setValue(0.86);
+          Animated.timing(gridPinchOpacity, {
+            toValue: 1,
+            duration: 140,
+            useNativeDriver: true,
+          }).start();
+        }
+        return next;
+      });
+    },
+    [gridPinchOpacity]
+  );
 
   // Navigation overlay fade state (detail overlays shrink the nav toward
   // the bottom). The dedicated full-screen search screen hides the dock while
@@ -842,6 +894,39 @@ function GalleryMain() {
       }),
     [scrollY]
   );
+
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubberDate, setScrubberDate] = useState('');
+  const picturesListRef = useRef<any>(null);
+  const scrubberY = useRef(new Animated.Value(0)).current;
+  const scrubberOpacity = useRef(new Animated.Value(0)).current;
+  const isScrubbingRef = useRef(false);
+  const currentScrubberYRef = useRef(0);
+  const startScrubberYRef = useRef(0);
+  const lastScrubberDateRef = useRef('');
+  const scrubberHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrubberTrackHeight = Math.max(
+    120,
+    windowHeight - (topInset + 56) - (Math.max(bottomInset, 12) + 84) - 42
+  );
+  const scrubberTrackRef = useRef(scrubberTrackHeight);
+  scrubberTrackRef.current = scrubberTrackHeight;
+
+  const scrubberVisibleRef = useRef(false);
+
+  const scheduleScrubberHide = useCallback(() => {
+    if (scrubberHideTimerRef.current) clearTimeout(scrubberHideTimerRef.current);
+    scrubberHideTimerRef.current = setTimeout(() => {
+      if (!isScrubbingRef.current) {
+        scrubberVisibleRef.current = false;
+        Animated.timing(scrubberOpacity, {
+          toValue: 0,
+          duration: 240,
+          useNativeDriver: true,
+        }).start();
+      }
+    }, 1100);
+  }, [scrubberOpacity]);
 
   useEffect(() => {
     scrollY.setValue(0);
@@ -928,13 +1013,25 @@ function GalleryMain() {
         stopIndexingRef.current = false;
 
         const loaded = await loadState();
-        // Same images array we already hold => keep the current state object so
-        // an idle 25 s tick does not identity-churn every grid memo (a full
-        // 6000-photo section rebuild) for nothing.
         setState(prev => (prev.images === loaded.images ? prev : loaded));
 
-        const gallery = await GalleryNative.listImages();
-        setGalleryPhotos(prev => (sameGallery(prev, gallery) ? prev : gallery));
+        // Check fast MediaStore fingerprint before doing a full MediaStore scan.
+        let fp: string | null = null;
+        try {
+          fp = await GalleryNative.getMediaFingerprint();
+        } catch {
+          fp = null;
+        }
+
+        let gallery = galleryPhotosRef.current;
+        const fpChanged = !fp || fp !== lastMediaFingerprintRef.current || gallery.length === 0;
+        if (fpChanged) {
+          gallery = await GalleryNative.listImages();
+          if (fp) lastMediaFingerprintRef.current = fp;
+          galleryPhotosRef.current = gallery;
+          setGalleryPhotos(prev => (sameGallery(prev, gallery) ? prev : gallery));
+          GalleryNative.writeText('gallery_cache.json', JSON.stringify(gallery.slice(0, 120))).catch(() => {});
+        }
 
         const stale = staleImageIds(loaded, gallery);
         let currentState = loaded;
@@ -953,8 +1050,6 @@ function GalleryMain() {
           currentState = await indexNewImages(
             currentState,
             (done, total) => {
-              // Progress bar updates at most ~3x/second (always on the first
-              // and last photo); per-photo updates were pure render churn.
               const now = Date.now();
               if (done === 1 || done === total || now - lastProgressAtRef.current >= 300) {
                 lastProgressAtRef.current = now;
@@ -962,11 +1057,27 @@ function GalleryMain() {
               }
             },
             intermediate => {
-              setState(intermediate);
+              if (isScrollingRef.current) {
+                deferredAiStateRef.current = intermediate;
+              } else {
+                deferredAiStateRef.current = null;
+                setState(intermediate);
+              }
             },
             () => stopIndexingRef.current,
+            gallery,
+            () => isScrollingRef.current,
           );
+          deferredAiStateRef.current = null;
           setState(currentState);
+        }
+
+        // Release ONNX Runtime sessions once all pending photos are indexed.
+        const remainingAfter = gallery.filter(
+          g => g.mediaType !== 'video' && !new Set(currentState.images.map(i => i.id)).has(g.id)
+        );
+        if (remainingAfter.length === 0) {
+          releaseSessions().catch(() => {});
         }
 
         // Close each pass with at most ONE exact average-linkage re-cluster
@@ -989,25 +1100,61 @@ function GalleryMain() {
   }, []);
 
   useEffect(() => {
-    // 1. Instantly load gallery photos from MediaStore for zero-delay Pictures launch
-    GalleryNative.listImages()
-      .then(photos => {
-        if (Array.isArray(photos) && photos.length > 0) {
-          setGalleryPhotos(prev => (sameGallery(prev, photos) ? prev : photos));
+    let cancelled = false;
+    (async () => {
+      // 1. Instant cached first paint so cold launch never shows an empty state.
+      try {
+        const cachedRaw = await GalleryNative.readText('gallery_cache.json');
+        if (cachedRaw && !cancelled) {
+          const cached = JSON.parse(cachedRaw);
+          if (Array.isArray(cached) && cached.length > 0 && galleryPhotosRef.current.length === 0) {
+            galleryPhotosRef.current = cached;
+            setGalleryPhotos(cached);
+          }
         }
-      })
-      .catch(e => console.warn('Fast photo listing error', e));
+      } catch {
+        // Ignore corrupt cache.
+      }
+
+      // 2. Paginated discovery: fetch first 100 items immediately, then load the full
+      // library in a single pass after a short breather so thumbnails & taps stay instant.
+      try {
+        const first = await GalleryNative.listImagesPage(100, 0);
+        if (!cancelled && Array.isArray(first.items) && first.items.length > 0) {
+          galleryPhotosRef.current = first.items;
+          setGalleryPhotos(prev => (sameGallery(prev, first.items) ? prev : first.items));
+          GalleryNative.writeText('gallery_cache.json', JSON.stringify(first.items.slice(0, 120))).catch(() => {});
+        }
+        if (first.hasMore && !cancelled) {
+          await new Promise(r => setTimeout(r, 250));
+          const all = await GalleryNative.listImages();
+          if (!cancelled && Array.isArray(all) && all.length > 0) {
+            galleryPhotosRef.current = all;
+            setGalleryPhotos(prev => (sameGallery(prev, all) ? prev : all));
+          }
+        }
+        try {
+          lastMediaFingerprintRef.current = await GalleryNative.getMediaFingerprint();
+        } catch {
+          // Ignore fingerprint error.
+        }
+      } catch (e) {
+        console.warn('Fast photo listing error', e);
+      }
+    })();
 
     (async () => {
       try {
         const initial = await loadState();
         if (initial && initial.images.length > 0) {
-          // Normally the persisted clusters were stored with these images and
-          // this is a no-op. If the app was killed mid-pass they were not, so
-          // cluster here — time-sliced — instead of letting the first People
-          // render block the UI for seconds.
-          const warmed = await ensureClusters(initial);
-          setState(warmed);
+          setState(initial);
+          if (!initial.clusters || initial.clusters.length === 0) {
+            setTimeout(() => {
+              ensureClusters(initial)
+                .then(warmed => setState(warmed))
+                .catch(e => console.warn('Deferred ensureClusters error', e));
+            }, 600);
+          }
         }
       } catch (e) {
         console.warn('Failed to load initial state', e);
@@ -1049,6 +1196,8 @@ function GalleryMain() {
       try {
         const ok = await grant();
         if (ok) {
+          // Let initial UI & visible thumbnails settle before starting background ONNX inference.
+          await new Promise(r => setTimeout(r, 2000));
           await startGentleIndexing();
         }
       } catch (e) {
@@ -1076,6 +1225,7 @@ function GalleryMain() {
         }
       } else if (nextAppState === 'background') {
         stopIndexingRef.current = true;
+        releaseSessions().catch(() => {});
       }
     });
 
@@ -1143,7 +1293,8 @@ function GalleryMain() {
         }
       }
       if (Object.keys(pendingBatch).length > 0) {
-        setThumbs(prev => ({ ...prev, ...pendingBatch }));
+        const toFlush = { ...pendingBatch };
+        setThumbs(prev => ({ ...prev, ...toFlush }));
         GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
       }
     })();
@@ -1462,26 +1613,221 @@ function GalleryMain() {
       return [item as PhotoItem];
     };
     const items = flatten(filteredPictures);
-    return items.map(item => {
-      const meta = photoMetaMap.get(item.id);
-      return {
-        id: item.id,
-        uri: item.uri,
-        thumbUri: (item as any).thumbUri || (Platform.OS === 'android' ? `content://com.app.gallery.thumb/${item.id}` : item.uri),
-        width: item.width,
-        height: item.height,
-        dateTaken: item.dateTaken || meta?.dateTaken,
-        location: (item as any).location || meta?.location,
-        mediaType: item.mediaType,
-        durationMs: item.durationMs,
-      };
+    const mapped = items.map(item => ({
+      id: item.id,
+      uri: item.uri,
+      thumbUri: (item as any).thumbUri || (Platform.OS === 'android' ? `content://com.app.gallery.thumb/${item.id}` : item.uri),
+      width: item.width,
+      height: item.height,
+      dateTaken: item.dateTaken,
+      location: (item as any).location,
+      mediaType: item.mediaType,
+      durationMs: item.durationMs,
+    }));
+    return mapped.sort((a, b) => {
+      const da = a.dateTaken || 0;
+      const db = b.dateTaken || 0;
+      if (db !== da) return db - da;
+      return b.id - a.id;
     });
-  }, [filteredPictures, photoMetaMap]);
+  }, [filteredPictures]);
 
   const picturesSectionItems = useMemo(() => {
     const w = winWidth > 0 ? winWidth : SCREEN_WIDTH;
-    return groupPhotosByDate(normalizedPictures, picturesColumns, picturesGranularity, w);
+    return groupPhotosByDate(normalizedPictures, picturesColumns, picturesGranularity, w, true);
   }, [normalizedPictures, picturesColumns, picturesGranularity, winWidth]);
+
+  const picturesLayout = useMemo(() => {
+    const offsets = new Array<number>(picturesSectionItems.length);
+    const lengths = new Array<number>(picturesSectionItems.length);
+    const headerTitles = new Array<string>(picturesSectionItems.length);
+    const headerTimestamps = new Array<number>(picturesSectionItems.length);
+    const yearOffsets: { year: number; offsetY: number }[] = [];
+    const seenYears = new Set<number>();
+    let y = 0;
+    let currentHeader = '';
+    let currentTs = 0;
+    for (let i = 0; i < picturesSectionItems.length; i++) {
+      const it = picturesSectionItems[i];
+      if (it.type === 'header') {
+        currentHeader = it.title;
+        currentTs = it.timestamp ?? 0;
+        if (currentTs > 0) {
+          const yr = new Date(currentTs).getFullYear();
+          if (!seenYears.has(yr)) {
+            seenYears.add(yr);
+            yearOffsets.push({ year: yr, offsetY: y });
+          }
+        }
+      }
+      headerTitles[i] = currentHeader;
+      headerTimestamps[i] = currentTs;
+      const len =
+        it.type === 'header'
+          ? 48
+          : Math.round((it.rowHeight ?? picturesTileSize) + GRID_GAP);
+      offsets[i] = y;
+      lengths[i] = len;
+      y += len;
+    }
+    return {
+      offsets,
+      lengths,
+      headerTitles,
+      headerTimestamps,
+      yearOffsets,
+      totalHeight: y + contentTopPadding + 110,
+    };
+  }, [picturesSectionItems, picturesTileSize, contentTopPadding]);
+
+  const scrubberYearMarkers = useMemo(() => {
+    const maxScroll = Math.max(1, picturesLayout.totalHeight - windowHeight);
+    if (maxScroll <= 1 || picturesLayout.yearOffsets.length === 0) return [];
+    const markers: { year: number; top: number }[] = [];
+    const MIN_YEAR_GAP = 26;
+    let lastTop = -MIN_YEAR_GAP;
+    for (const item of picturesLayout.yearOffsets) {
+      const scrollTarget = item.offsetY === 0 ? 0 : item.offsetY + contentTopPadding;
+      const ratio = Math.max(0, Math.min(1, scrollTarget / maxScroll));
+      const top = ratio * scrubberTrackHeight;
+      if (top - lastTop >= MIN_YEAR_GAP) {
+        markers.push({ year: item.year, top });
+        lastTop = top;
+      }
+    }
+    return markers;
+  }, [picturesLayout, windowHeight, scrubberTrackHeight, contentTopPadding]);
+
+  const picturesLayoutRef = useRef(picturesLayout);
+  picturesLayoutRef.current = picturesLayout;
+  const windowHeightRef = useRef(windowHeight);
+  windowHeightRef.current = windowHeight;
+
+  const getDateAtScrollOffset = useCallback((offsetY: number): string => {
+    const { offsets, headerTitles, headerTimestamps } = picturesLayoutRef.current;
+    if (offsets.length === 0) return '';
+    const adj = Math.max(0, offsetY - contentTopPadding);
+    let lo = 0;
+    let hi = offsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (offsets[mid] <= adj) lo = mid;
+      else hi = mid - 1;
+    }
+    return formatScrubberLabel(
+      headerTimestamps[lo],
+      headerTitles[lo] || '',
+      picturesGranularity,
+    );
+  }, [contentTopPadding, picturesGranularity]);
+
+  const onPicturesScroll = useMemo(
+    () =>
+      Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
+        useNativeDriver: Platform.OS !== 'web',
+        listener: (e: any) => {
+          if (isScrubbingRef.current) return;
+          const y = e?.nativeEvent?.contentOffset?.y ?? 0;
+          const maxScroll = Math.max(
+            1,
+            picturesLayoutRef.current.totalHeight - windowHeightRef.current
+          );
+          if (maxScroll <= 1) return;
+          const ratio = Math.max(0, Math.min(1, y / maxScroll));
+          const nextY = ratio * scrubberTrackRef.current;
+          currentScrubberYRef.current = nextY;
+          scrubberY.setValue(nextY);
+          if (y > 40) {
+            if (!scrubberVisibleRef.current) {
+              scrubberVisibleRef.current = true;
+              scrubberOpacity.setValue(1);
+            }
+            scheduleScrubberHide();
+          }
+        },
+      }),
+    [scrollY, scrubberY, scrubberOpacity, scheduleScrubberHide]
+  );
+
+  const scrubberPan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: () => {
+          if (scrubberHideTimerRef.current) clearTimeout(scrubberHideTimerRef.current);
+          isScrubbingRef.current = true;
+          setIsScrubbing(true);
+          scrubberOpacity.setValue(1);
+          startScrubberYRef.current = currentScrubberYRef.current;
+          const maxScroll = Math.max(
+            1,
+            picturesLayoutRef.current.totalHeight - windowHeightRef.current
+          );
+          const ratio = Math.max(
+            0,
+            Math.min(1, currentScrubberYRef.current / Math.max(1, scrubberTrackRef.current))
+          );
+          const title = getDateAtScrollOffset(ratio * maxScroll);
+          lastScrubberDateRef.current = title;
+          setScrubberDate(title);
+        },
+        onPanResponderMove: (_evt, gs) => {
+          const trackH = Math.max(1, scrubberTrackRef.current);
+          const nextY = Math.max(0, Math.min(trackH, startScrubberYRef.current + gs.dy));
+          currentScrubberYRef.current = nextY;
+          scrubberY.setValue(nextY);
+          const maxScroll = Math.max(
+            1,
+            picturesLayoutRef.current.totalHeight - windowHeightRef.current
+          );
+          const scrollOffset = (nextY / trackH) * maxScroll;
+          picturesListRef.current?.scrollToOffset({
+            offset: scrollOffset,
+            animated: false,
+          });
+          const title = getDateAtScrollOffset(scrollOffset);
+          if (title !== lastScrubberDateRef.current) {
+            lastScrubberDateRef.current = title;
+            setScrubberDate(title);
+          }
+        },
+        onPanResponderRelease: () => {
+          isScrubbingRef.current = false;
+          setIsScrubbing(false);
+          scheduleScrubberHide();
+        },
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderTerminate: () => {
+          isScrubbingRef.current = false;
+          setIsScrubbing(false);
+          scheduleScrubberHide();
+        },
+      }),
+    [scrubberY, scrubberOpacity, getDateAtScrollOffset, scheduleScrubberHide]
+  );
+
+  const getPicturesItemLayout = useCallback(
+    (_: ArrayLike<GallerySectionItem> | null | undefined, index: number) => ({
+      length: picturesLayout.lengths[index] ?? 0,
+      offset: picturesLayout.offsets[index] ?? 0,
+      index,
+    }),
+    [picturesLayout]
+  );
+
+  const handlePicturesScrollStart = useCallback(() => {
+    isScrollingRef.current = true;
+  }, []);
+
+  const handlePicturesScrollEnd = useCallback(() => {
+    isScrollingRef.current = false;
+    const pending = deferredAiStateRef.current;
+    if (pending) {
+      deferredAiStateRef.current = null;
+      setState(pending);
+    }
+  }, []);
 
   const selectedPersonSectionItems = useMemo(() => {
     if (!selectedPerson) return [];
@@ -1660,11 +2006,32 @@ function GalleryMain() {
       <PersonGridCard
         item={item}
         thumb={thumbs[item.id]}
+        cardWidth={personCardWidth}
+        cardHeight={personCardHeight}
         onSelect={setSelectedPerson}
         onRename={handleOpenRename}
       />
     ),
-    [thumbs, handleOpenRename]
+    [thumbs, personCardWidth, personCardHeight, handleOpenRename]
+  );
+
+  const ambiguousPair = useMemo(
+    () => (state && !searchQuery ? findAmbiguousPair(state, allPeople) : null),
+    [state, allPeople, searchQuery]
+  );
+
+  const handleResolvePersonMatch = useCallback(
+    async (verdict: MergeVerdict) => {
+      if (!state || !ambiguousPair) return;
+      const next = await resolvePersonMatch(
+        state,
+        ambiguousPair.a,
+        ambiguousPair.b,
+        verdict
+      );
+      setState(next);
+    },
+    [state, ambiguousPair]
   );
 
   const picturesContentStyle = useMemo(
@@ -1711,8 +2078,6 @@ function GalleryMain() {
 
 
   const isScanning = status.kind === 'scanning';
-  const progressPercent =
-    isScanning && status.total > 0 ? Math.round((status.done / status.total) * 100) : 0;
 
   return (
     <View style={styles.root}>
@@ -1736,8 +2101,6 @@ function GalleryMain() {
           </Text>
         </View>
       </Animated.View>
-
-      <QuietProgressBar isScanning={isScanning} percent={progressPercent} top={topInset + 4} />
 
       {/* Main Viewport */}
       <View style={styles.mainViewport}>
@@ -1766,10 +2129,10 @@ function GalleryMain() {
               return;
             }
             const ratio = d / pinchGridRef.current.startDist;
-            if (ratio > 1.25) {
+            if (ratio > 1.2) {
               stepGridZoom(-1);
               pinchGridRef.current.startDist = d;
-            } else if (ratio < 0.8) {
+            } else if (ratio < 0.83) {
               stepGridZoom(1);
               pinchGridRef.current.startDist = d;
             }
@@ -1800,19 +2163,27 @@ function GalleryMain() {
               } as any)
             : {})}
         >
-          <FlatList<GallerySectionItem>
-            data={picturesSectionItems}
-            keyExtractor={idKeyExtractor}
-            scrollEnabled={!isPinchingGrid}
-            onScroll={onMainScroll}
-            scrollEventThrottle={16}
-            overScrollMode="always"
-            contentContainerStyle={picturesContentStyle}
-            initialNumToRender={16}
-            maxToRenderPerBatch={12}
-            windowSize={5}
-            updateCellsBatchingPeriod={40}
-            removeClippedSubviews={Platform.OS === 'android'}
+          <Animated.View style={{ flex: 1, opacity: gridPinchOpacity }}>
+            <Animated.FlatList<GallerySectionItem>
+              ref={picturesListRef}
+              data={picturesSectionItems}
+              keyExtractor={idKeyExtractor}
+              getItemLayout={getPicturesItemLayout}
+              showsVerticalScrollIndicator={false}
+              scrollEnabled={!isPinchingGrid}
+              onScroll={onPicturesScroll}
+              onScrollBeginDrag={handlePicturesScrollStart}
+              onMomentumScrollBegin={handlePicturesScrollStart}
+              onScrollEndDrag={handlePicturesScrollEnd}
+              onMomentumScrollEnd={handlePicturesScrollEnd}
+              scrollEventThrottle={16}
+              overScrollMode="always"
+              contentContainerStyle={picturesContentStyle}
+              initialNumToRender={12}
+              maxToRenderPerBatch={8}
+              windowSize={3}
+              updateCellsBatchingPeriod={30}
+              removeClippedSubviews={Platform.OS === 'android'}
             ListEmptyComponent={
               <View style={styles.emptyContainer}>
                 {status.kind === 'error' ? (
@@ -1843,49 +2214,186 @@ function GalleryMain() {
             }
             renderItem={renderPicturesItem}
           />
+          </Animated.View>
+
+          {picturesLayout.totalHeight > windowHeight * 1.25 && (
+            <Animated.View
+              style={[
+                styles.scrubberTrack,
+                {
+                  top: topInset + 56,
+                  bottom: Math.max(bottomInset, 12) + 84,
+                  opacity: scrubberOpacity,
+                },
+              ]}
+              pointerEvents="box-none"
+            >
+              {isScrubbing &&
+                scrubberYearMarkers.map(m => (
+                  <View
+                    key={m.year}
+                    pointerEvents="none"
+                    style={[styles.scrubberYearPill, { top: m.top + 11 }]}
+                  >
+                    <Text style={styles.scrubberYearText} numberOfLines={1}>
+                      {m.year}
+                    </Text>
+                  </View>
+                ))}
+              {isScrubbing && scrubberDate ? (
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.scrubberDatePill,
+                    scrubberYearMarkers.length > 0 && styles.scrubberDatePillOffset,
+                    { transform: [{ translateY: scrubberY }] },
+                  ]}
+                >
+                  <Text style={styles.scrubberDateText} numberOfLines={1}>
+                    {scrubberDate}
+                  </Text>
+                </Animated.View>
+              ) : null}
+              <Animated.View
+                style={[
+                  styles.scrubberHandleWrap,
+                  { transform: [{ translateY: scrubberY }] },
+                ]}
+                hitSlop={{ top: 14, bottom: 14, left: 16, right: 12 }}
+                {...scrubberPan.panHandlers}
+              >
+                <View style={styles.scrubberThumb}>
+                  <View style={styles.scrubberThumbBar} />
+                </View>
+              </Animated.View>
+            </Animated.View>
+          )}
         </View>
 
         {/* ================= TAB 2: PEOPLE ================= */}
         <View style={[styles.tabContainer, activeMainTab !== 'people' && styles.hiddenTab]}>
           {/* 3-Column People Grid */}
-          <FlatList
+          <Animated.FlatList
             key="people-3"
             data={filteredPeople}
             numColumns={3}
+            columnWrapperStyle={styles.peopleColumnWrapper}
+            showsVerticalScrollIndicator={false}
             onScroll={onMainScroll}
             scrollEventThrottle={16}
             overScrollMode="always"
             keyExtractor={idKeyExtractor}
             contentContainerStyle={peopleGridContentStyle}
             ListHeaderComponent={
-              favoritePeople.length > 0 ? (
-                <View style={styles.favoritesSection}>
-                  <Text style={styles.sectionTitle}>Favorites</Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.favoritesScroll}>
-                    {favoritePeople.map(p => {
-                      const thumb = thumbs[p.id];
-                      return (
-                        <TouchableOpacity
-                          key={p.id}
-                          style={styles.favoriteItem}
-                          onPress={() => setSelectedPerson(p)}
-                        >
-                          <View style={styles.favoriteAvatarRing}>
-                            {thumb ? (
-                              <Image source={{ uri: thumb }} style={styles.favoriteAvatar} fadeDuration={0} />
+              ambiguousPair || favoritePeople.length > 0 ? (
+                <View>
+                  {ambiguousPair && (
+                    <View style={styles.confirmBanner}>
+                      <View style={styles.confirmBannerTop}>
+                        <View style={styles.confirmAvatarsRow}>
+                          <TouchableOpacity
+                            activeOpacity={0.8}
+                            onPress={() => setSelectedPerson(ambiguousPair.a)}
+                            style={styles.confirmAvatarWrap}
+                          >
+                            {thumbs[ambiguousPair.a.id] ? (
+                              <Image
+                                source={{ uri: thumbs[ambiguousPair.a.id] }}
+                                style={styles.confirmAvatarImg}
+                                fadeDuration={0}
+                              />
                             ) : (
-                              <View style={[styles.favoriteAvatar, styles.avatarPlaceholder]}>
-                                <Text style={styles.avatarInitial}>{p.name?.[0] || '?'}</Text>
+                              <View style={[styles.confirmAvatarImg, styles.avatarPlaceholder]}>
+                                <Text style={styles.avatarInitial}>
+                                  {ambiguousPair.a.name?.[0] || '?'}
+                                </Text>
                               </View>
                             )}
-                          </View>
-                          <Text style={styles.favoriteName} numberOfLines={1}>
-                            {p.name || 'Unnamed'}
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            activeOpacity={0.8}
+                            onPress={() => setSelectedPerson(ambiguousPair.b)}
+                            style={[styles.confirmAvatarWrap, styles.confirmAvatarSecond]}
+                          >
+                            {thumbs[ambiguousPair.b.id] ? (
+                              <Image
+                                source={{ uri: thumbs[ambiguousPair.b.id] }}
+                                style={styles.confirmAvatarImg}
+                                fadeDuration={0}
+                              />
+                            ) : (
+                              <View style={[styles.confirmAvatarImg, styles.avatarPlaceholder]}>
+                                <Text style={styles.avatarInitial}>
+                                  {ambiguousPair.b.name?.[0] || '?'}
+                                </Text>
+                              </View>
+                            )}
+                          </TouchableOpacity>
+                        </View>
+                        <View style={styles.confirmTextWrap}>
+                          <Text style={styles.confirmTitle} numberOfLines={2}>
+                            {ambiguousPair.a.name
+                              ? `Same person as ${ambiguousPair.a.name}?`
+                              : 'Are these the same person?'}
                           </Text>
+                        </View>
+                      </View>
+                      <View style={styles.confirmActionsRow}>
+                        <TouchableOpacity
+                          style={[styles.confirmBtn, styles.confirmBtnPrimary]}
+                          activeOpacity={0.8}
+                          onPress={() => void handleResolvePersonMatch('same')}
+                        >
+                          <Text style={styles.confirmBtnPrimaryText}>Yes</Text>
                         </TouchableOpacity>
-                      );
-                    })}
-                  </ScrollView>
+                        <TouchableOpacity
+                          style={styles.confirmBtn}
+                          activeOpacity={0.8}
+                          onPress={() => void handleResolvePersonMatch('different')}
+                        >
+                          <Text style={styles.confirmBtnText}>No</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={styles.confirmBtn}
+                          activeOpacity={0.8}
+                          onPress={() => void handleResolvePersonMatch('unsure')}
+                        >
+                          <Text style={styles.confirmBtnMutedText}>Not sure</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  )}
+
+                  {favoritePeople.length > 0 && (
+                    <View style={styles.favoritesSection}>
+                      <Text style={styles.sectionTitle}>Favorites</Text>
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.favoritesScroll}>
+                        {favoritePeople.map(p => {
+                          const thumb = thumbs[p.id];
+                          return (
+                            <TouchableOpacity
+                              key={p.id}
+                              style={styles.favoriteItem}
+                              onPress={() => setSelectedPerson(p)}
+                            >
+                              <View style={styles.favoriteAvatarRing}>
+                                {thumb ? (
+                                  <Image source={{ uri: thumb }} style={styles.favoriteAvatar} fadeDuration={0} />
+                                ) : (
+                                  <View style={[styles.favoriteAvatar, styles.avatarPlaceholder]}>
+                                    <Text style={styles.avatarInitial}>{p.name?.[0] || '?'}</Text>
+                                  </View>
+                                )}
+                              </View>
+                              <Text style={styles.favoriteName} numberOfLines={1}>
+                                {p.name || 'Unnamed'}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+                  )}
                 </View>
               ) : null
             }
@@ -1907,19 +2415,17 @@ function GalleryMain() {
                       <Text style={styles.retryButtonText}>Grant Access</Text>
                     </TouchableOpacity>
                   </>
-                ) : (
+                ) : searchQuery ? (
                   <>
-                    <Text style={styles.emptyTitle}>
-                      {isScanning ? 'Updating…' : 'No People Found'}
-                    </Text>
+                    <Text style={styles.emptyTitle}>No Results</Text>
                     <Text style={styles.emptySubtitle}>
-                      {isScanning
-                        ? 'Finding and organizing people in your photos.'
-                        : searchQuery
-                        ? 'No one matches your search.'
-                        : 'People will appear here automatically.'}
+                      Try searching for a different name.
                     </Text>
                   </>
+                ) : (
+                  <Text style={styles.emptySubtitle}>
+                    Moments with friends and family will gather here automatically.
+                  </Text>
                 )}
               </View>
             }
@@ -1929,7 +2435,7 @@ function GalleryMain() {
 
         {/* ================= TAB 3: ALBUMS ================= */}
         <View style={[styles.tabContainer, activeMainTab !== 'albums' && styles.hiddenTab]}>
-          <ScrollView
+          <Animated.ScrollView
             contentContainerStyle={[styles.albumsGrid, { paddingTop: contentTopPadding }]}
             onScroll={onMainScroll}
             scrollEventThrottle={16}
@@ -1991,7 +2497,7 @@ function GalleryMain() {
                 })}
               </View>
             )}
-          </ScrollView>
+          </Animated.ScrollView>
         </View>
       </View>
 
@@ -3121,24 +3627,80 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.6,
   },
-  quietProgressContainer: {
-    position: 'absolute',
-    left: 20,
-    right: 20,
-    zIndex: 998,
-  },
-  progressBarBackground: {
-    height: 2,
-    backgroundColor: colors.surfaceInset,
-    borderRadius: 1,
-    overflow: 'hidden',
-  },
-  progressBarFill: {
-    height: '100%',
-    backgroundColor: colors.accent,
-  },
   favoritesSection: {
     marginBottom: 16,
+  },
+  confirmBanner: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    marginHorizontal: spacing.xs,
+    marginBottom: spacing.md,
+    gap: spacing.sm + 2,
+  },
+  confirmBannerTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+  },
+  confirmAvatarsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  confirmAvatarWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: radii.pill,
+    overflow: 'hidden',
+    borderWidth: 2,
+    borderColor: colors.surface,
+    backgroundColor: colors.surfaceInset,
+  },
+  confirmAvatarSecond: {
+    marginLeft: -10,
+  },
+  confirmAvatarImg: {
+    width: '100%',
+    height: '100%',
+  },
+  confirmTextWrap: {
+    flex: 1,
+  },
+  confirmTitle: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.md,
+    fontWeight: typography.fontWeight.semibold,
+  },
+  confirmActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  confirmBtn: {
+    flex: 1,
+    height: 34,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surfaceInset,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmBtnPrimary: {
+    backgroundColor: colors.accent,
+  },
+  confirmBtnPrimaryText: {
+    color: colors.bg,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.semibold,
+  },
+  confirmBtnText: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.medium,
+  },
+  confirmBtnMutedText: {
+    color: colors.textMuted,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.medium,
   },
   sectionTitle: {
     color: colors.textPrimary,
@@ -3189,16 +3751,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingBottom: 110,
   },
+  peopleColumnWrapper: {
+    gap: 10,
+    marginBottom: 10,
+  },
   personGridItem: {
-    flex: 1 / 3,
-    maxWidth: '33.333%',
     alignItems: 'center',
-    marginBottom: 14,
-    paddingHorizontal: 5,
   },
   avatarContainer: {
-    width: '100%',
-    aspectRatio: 3 / 4,
     borderRadius: radii.lg,
     overflow: 'hidden',
     backgroundColor: colors.surface,
@@ -3252,6 +3812,64 @@ const styles = StyleSheet.create({
   },
   picturesContent: {
     paddingBottom: 110,
+  },
+  scrubberTrack: {
+    position: 'absolute',
+    left: 0,
+    right: 2,
+    alignItems: 'flex-end',
+    zIndex: 50,
+  },
+  scrubberHandleWrap: {
+    width: 44,
+    height: 42,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  scrubberThumb: {
+    width: 20,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: colors.surfaceGlass,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scrubberThumbBar: {
+    width: 3,
+    height: 16,
+    borderRadius: 2,
+    backgroundColor: colors.textMuted,
+  },
+  scrubberDatePill: {
+    position: 'absolute',
+    top: 7,
+    right: 30,
+    backgroundColor: colors.surfaceGlassHeavy,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+    zIndex: 60,
+  },
+  scrubberDatePillOffset: {
+    right: 84,
+  },
+  scrubberDateText: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.semibold,
+  },
+  scrubberYearPill: {
+    position: 'absolute',
+    right: 28,
+    backgroundColor: colors.surfaceGlass,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  scrubberYearText: {
+    color: colors.textMuted,
+    fontSize: typography.fontSize.xs,
+    fontWeight: typography.fontWeight.semibold,
   },
   picturesRow: {
     gap: 1.5,
@@ -3430,7 +4048,8 @@ const styles = StyleSheet.create({
   dockIconPill: {
     width: 48,
     height: 34,
-    borderRadius: radii.pill,
+    borderRadius: 17,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -3539,9 +4158,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   dateSectionHeader: {
+    height: 48,
     paddingHorizontal: 16,
-    paddingTop: 20,
-    paddingBottom: 8,
+    paddingTop: 14,
+    paddingBottom: 6,
     justifyContent: 'center',
   },
   dateSectionTitle: {

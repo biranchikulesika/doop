@@ -76,6 +76,11 @@ class GalleryThumbnailProvider : ContentProvider() {
     Thread(r, "gallery-thumb-pipe").apply { isDaemon = true }
   }
 
+  /** Serialized background writer so disk caching never blocks Binder openFile(). */
+  private val diskWriters = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "gallery-thumb-disk").apply { isDaemon = true }
+  }
+
   override fun onCreate(): Boolean {
     val ctx = context ?: return false
     thumbsDir = File(ctx.cacheDir, "gallery_thumbs").apply { mkdirs() }
@@ -112,22 +117,20 @@ class GalleryThumbnailProvider : ContentProvider() {
     bitmap.recycle()
     memThumbs.put(key, bytes)
 
-    // Best-effort disk cache for the next request; the memory cache still
-    // serves this one if flash is full or the write fails.
-    try {
-      val tmp = File(thumbsDir, "$id.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
-      FileOutputStream(tmp).use { it.write(bytes) }
-      if (!tmp.renameTo(cachedFile)) {
-        if (!cachedFile.exists()) {
-          tmp.copyTo(cachedFile, overwrite = true)
+    // Persist to disk asynchronously so the Binder openFile() returns immediately.
+    diskWriters.execute {
+      try {
+        if (cachedFile.exists() && cachedFile.length() > 0) return@execute
+        val tmp = File(thumbsDir, "$id.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
+        FileOutputStream(tmp).use { it.write(bytes) }
+        if (!tmp.renameTo(cachedFile)) {
+          if (!cachedFile.exists()) {
+            tmp.copyTo(cachedFile, overwrite = true)
+          }
+          tmp.delete()
         }
-        tmp.delete()
+      } catch (_: Throwable) {
       }
-    } catch (_: Throwable) {
-    }
-
-    if (cachedFile.exists() && cachedFile.length() > 0) {
-      return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
     }
     return serveBytes(bytes)
   }

@@ -73,6 +73,26 @@ function fromBase64(b64: string): Uint8Array {
   return out;
 }
 
+function toBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < len;
+    const has2 = i + 2 < len;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    chunks.push(
+      B64_CHARS[(n >> 18) & 63] +
+        B64_CHARS[(n >> 12) & 63] +
+        (has1 ? B64_CHARS[(n >> 6) & 63] : '=') +
+        (has2 ? B64_CHARS[n & 63] : '='),
+    );
+  }
+  return chunks.join('');
+}
+
 
 export const GalleryNative = {
   requiredPermission: (): Promise<string> => required(Gallery, 'Gallery').requiredPermission(),
@@ -98,6 +118,15 @@ export const GalleryNative = {
   },
 
   listImages: (): Promise<GalleryImage[]> => required(Gallery, 'Gallery').listImages(),
+
+  listImagesPage: (
+    limit: number,
+    offset: number
+  ): Promise<{ items: GalleryImage[]; hasMore: boolean }> =>
+    required(Gallery, 'Gallery').listImagesPage(limit, offset),
+
+  getMediaFingerprint: (): Promise<string> =>
+    required(Gallery, 'Gallery').getMediaFingerprint(),
 
   async decodeImage(id: number, maxEdge: number = DECODE_MAX_EDGE): Promise<DecodedImage> {
     const r = await required(Gallery, 'Gallery').decodeImage(id, maxEdge);
@@ -130,4 +159,20 @@ export const GalleryNative = {
     required(Gallery, 'Gallery').writeText(name, text),
   getModelPath: (name: string): Promise<string> =>
     required(Gallery, 'Gallery').getModelPath(name),
+
+  async clusterEmbeddings(
+    embeddings: Float32Array[],
+    threshold: number,
+  ): Promise<number[][] | null> {
+    if (Platform.OS !== 'android' || !Gallery?.clusterEmbeddings) return null;
+    if (embeddings.length === 0) return [];
+    const n = embeddings.length;
+    const dim = embeddings[0].length;
+    const flat = new Float32Array(n * dim);
+    for (let i = 0; i < n; i++) {
+      flat.set(embeddings[i], i * dim);
+    }
+    const bytes = new Uint8Array(flat.buffer, flat.byteOffset, flat.byteLength);
+    return Gallery.clusterEmbeddings(toBase64(bytes), n, dim, threshold);
+  },
 };

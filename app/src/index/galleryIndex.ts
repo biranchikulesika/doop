@@ -67,16 +67,24 @@ export type Person = {
   photos: { imageId: number; faceIndex: number; bbox: [number, number, number, number] }[];
 };
 
+export type MergeVerdict = 'same' | 'different' | 'unsure';
+
 export type Persisted = {
   images: IndexedImage[];
   labels: Record<string, string>;
   clusters?: number[][];
+  verdicts?: Record<string, MergeVerdict>;
 };
 
 let activeLabels: Record<string, string> = {};
+let activeVerdicts: Record<string, MergeVerdict> = {};
 
 function emptyState(): Persisted {
-  return { images: [], labels: { ...activeLabels }, clusters: [] };
+  return { images: [], labels: { ...activeLabels }, clusters: [], verdicts: { ...activeVerdicts } };
+}
+
+export function pairKey(a: string, b: string): string {
+  return a < b ? `${a}|${b}` : `${b}|${a}`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -146,7 +154,7 @@ export function isCacheStillValid(
  * recomputed from scratch.
  */
 function isAppendOnly(prev: IndexedImage[] | null, next: IndexedImage[]): boolean {
-  if (prev === null || prev.length > next.length) return false;
+  if (prev === null || prev.length === 0 || prev.length > next.length) return false;
   for (let i = 0; i < prev.length; i++) {
     if (prev[i] !== next[i]) return false;
   }
@@ -219,6 +227,7 @@ export async function loadState(): Promise<Persisted> {
     }
     const parsed = JSON.parse(raw) as Persisted;
     activeLabels = { ...(parsed.labels ?? {}) };
+    activeVerdicts = { ...(parsed.verdicts ?? {}) };
     const images = Array.isArray(parsed.images) ? parsed.images : [];
 
     const refs = buildRefs(images);
@@ -236,6 +245,7 @@ export async function loadState(): Promise<Persisted> {
       images,
       labels: { ...activeLabels },
       clusters: warm ? parsed.clusters : [],
+      verdicts: { ...activeVerdicts },
     };
     return persisted;
   } catch {
@@ -246,14 +256,22 @@ export async function loadState(): Promise<Persisted> {
 }
 
 async function saveState(state: Persisted): Promise<void> {
-  // Clusters are only written next to images they were actually computed for.
-  // An indexing pass appends photos between exact re-clusters, and pairing a
-  // fresh image list with stale cluster indices would make the next launch
-  // assign faces to the wrong people. When they are stale we store an empty
-  // list and the next launch re-clusters once (chunked — see ensureClusters).
+  // Keep cachedClusters incrementally attached before serializing so mid-pass
+  // checkpoints don't wipe clusters to [] and force a full re-cluster on launch.
+  if (
+    cachedImagesRef !== null &&
+    !isCacheStillValid(cachedImagesRef, state.images) &&
+    isAppendOnly(cachedImagesRef, state.images)
+  ) {
+    await attachNewImages(state.images);
+  }
   const fresh =
     cachedImagesRef !== null && isCacheStillValid(cachedImagesRef, state.images);
-  const toSave: Persisted = { ...state, clusters: fresh ? cachedClusters : [] };
+  const toSave: Persisted = {
+    ...state,
+    verdicts: { ...activeVerdicts },
+    clusters: fresh ? cachedClusters : [],
+  };
   persisted = toSave;
   await GalleryNative.writeText(FILE, JSON.stringify(toSave));
 }
@@ -343,8 +361,8 @@ function attachNewImages(images: IndexedImage[]): void {
     }
   }
 
-  // Everything above mutates the cached arrays in place, so only the image
-  // list reference needs refreshing.
+  // Keep largest groups first so newly appended faces never push main people down.
+  clusters.sort((p, q) => q.length - p.length || p[0] - q[0]);
   cachedImagesRef = images;
   cachedSnapshot = null;
 }
@@ -422,11 +440,11 @@ export async function ensureClusters(state: Persisted): Promise<Persisted> {
 
 export const BATCH_LIMIT = 20;
 
-export const GENTLE_DELAY_MS = 120; // 120ms gentle idle delay between photos: leaves UI fluid & phone cool
-export const THERMAL_COOLDOWN_EVERY = 25;
-export const THERMAL_COOLDOWN_MS = 1200; // Periodic thermal breather every 25 photos
-/** Time-boxed persistence: bounds the work a process kill can lose. */
-export const SAVE_EVERY_MS = 8000;
+export const GENTLE_DELAY_MS = 250; // 250ms gentle idle delay between photos: keeps JS thread & phone responsive
+export const THERMAL_COOLDOWN_EVERY = 20;
+export const THERMAL_COOLDOWN_MS = 1500; // Periodic thermal breather every 20 photos
+/** Time-boxed persistence: bounds the work a process kill can lose (and flushes on background). */
+export const SAVE_EVERY_MS = 25000;
 /** At most one UI rebuild per this interval while indexing (plus the 1st photo). */
 export const UI_UPDATE_EVERY_MS = 1200;
 
@@ -446,8 +464,10 @@ export async function indexNewImages(
   onProgress?: IndexProgressCallback,
   onUpdate?: (intermediate: Persisted) => void,
   shouldStop?: () => boolean,
+  preloadedGallery?: GalleryImage[],
+  shouldPause?: () => boolean,
 ): Promise<Persisted> {
-  const gallery = await GalleryNative.listImages();
+  const gallery = preloadedGallery ?? (await GalleryNative.listImages());
   const known = new Set(state.images.map(i => i.id));
   const pending = gallery.filter(g => g.mediaType !== 'video' && !known.has(g.id));
 
@@ -462,6 +482,9 @@ export async function indexNewImages(
   let lastUiAt = 0;
 
   for (let n = 0; n < pending.length; n++) {
+    while (shouldPause?.() && !shouldStop?.()) {
+      await new Promise(r => setTimeout(r, 120));
+    }
     if (shouldStop?.()) {
       break;
     }
@@ -555,10 +578,20 @@ export function people(state: Persisted): Person[] {
   const images = state.images;
 
   if (!isCacheStillValid(cachedImagesRef, images)) {
-    if (isAppendOnly(cachedImagesRef, images)) {
+    if (
+      isAppendOnly(cachedImagesRef, images) &&
+      cachedImagesRef !== null &&
+      images.length - cachedImagesRef.length <= 25
+    ) {
       attachNewImages(images);
     } else {
-      rebuildClusters(images, state);
+      let totalFaces = 0;
+      for (const img of images) totalFaces += (img.faces?.length ?? 0);
+      if (totalFaces <= 100) {
+        rebuildClusters(images, state);
+      } else {
+        return [];
+      }
     }
   }
 
@@ -637,7 +670,140 @@ export async function namePerson(
     delete activeLabels[id];
   }
 
-  const next = { ...state, labels: { ...activeLabels } };
+  const next = { ...state, labels: { ...activeLabels }, verdicts: { ...activeVerdicts } };
+  await saveState(next);
+  return next;
+}
+
+export type AmbiguousPair = {
+  a: Person;
+  b: Person;
+  distance: number;
+};
+
+function clusterCentroid(members: number[], refs: FaceRef[]): Float32Array | null {
+  if (members.length === 0) return null;
+  const dim = refs[members[0]]?.embedding.length || 0;
+  if (dim === 0) return null;
+  const sum = new Float32Array(dim);
+  for (const m of members) {
+    const emb = refs[m].embedding;
+    for (let k = 0; k < dim; k++) sum[k] += emb[k];
+  }
+  let norm = 0;
+  for (let k = 0; k < dim; k++) norm += sum[k] * sum[k];
+  if (norm <= 1e-12) return null;
+  const inv = 1 / Math.sqrt(norm);
+  for (let k = 0; k < dim; k++) sum[k] *= inv;
+  return sum;
+}
+
+/**
+ * Find a borderline pair of person clusters where the model is unsure
+ * (cosine distance in [0.45, 0.85]) and the user hasn't answered yet.
+ */
+export function findAmbiguousPair(
+  state: Persisted,
+  currentPeople?: Person[],
+): AmbiguousPair | null {
+  const groups = currentPeople ?? people(state);
+  if (groups.length < 2 || cachedClusters.length !== groups.length) return null;
+
+  const verdicts = state.verdicts ?? activeVerdicts;
+  const centroids: (Float32Array | null)[] = cachedClusters.map(c =>
+    clusterCentroid(c, cachedFaceRefs),
+  );
+
+  let best: AmbiguousPair | null = null;
+  let bestScore = Infinity;
+
+  const limit = Math.min(groups.length, 40);
+  for (let i = 0; i < limit; i++) {
+    const ci = centroids[i];
+    if (!ci) continue;
+    for (let j = i + 1; j < limit; j++) {
+      const cj = centroids[j];
+      if (!cj) continue;
+      const key = pairKey(groups[i].id, groups[j].id);
+      if (verdicts[key]) continue;
+
+      const d = cosineDistance(ci, cj);
+      if (d < 0.45 || d > 0.85) continue;
+
+      // Prefer pairs where at least one cluster is named, and closest to THRESHOLD.
+      const hasNamed = Boolean(groups[i].name || groups[j].name);
+      const score = Math.abs(d - THRESHOLD) + (hasNamed ? 0 : 0.15);
+      if (score < bestScore) {
+        bestScore = score;
+        // Put the named (or larger) person first as `a`.
+        const swap = !groups[i].name && Boolean(groups[j].name);
+        best = {
+          a: swap ? groups[j] : groups[i],
+          b: swap ? groups[i] : groups[j],
+          distance: d,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Record user confirmation ("same" | "different" | "unsure") for an ambiguous
+ * pair. On "same", merges `b` into `a` immediately and persists the updated
+ * clusters + labels.
+ */
+export async function resolvePersonMatch(
+  state: Persisted,
+  a: Person,
+  b: Person,
+  verdict: MergeVerdict,
+): Promise<Persisted> {
+  const key = pairKey(a.id, b.id);
+  activeVerdicts[key] = verdict;
+
+  if (verdict === 'same') {
+    // Ensure cluster cache is warm before merging.
+    people(state);
+    const aFaces = new Set(a.photos.map(p => `${p.imageId}:${p.faceIndex}`));
+    const bFaces = new Set(b.photos.map(p => `${p.imageId}:${p.faceIndex}`));
+
+    let idxA = -1;
+    let idxB = -1;
+    for (let i = 0; i < cachedClusters.length; i++) {
+      const members = cachedClusters[i];
+      if (idxA < 0 && members.some(m => aFaces.has(`${cachedFaceRefs[m].imageId}:${cachedFaceRefs[m].faceIndex}`))) {
+        idxA = i;
+      }
+      if (idxB < 0 && members.some(m => bFaces.has(`${cachedFaceRefs[m].imageId}:${cachedFaceRefs[m].faceIndex}`))) {
+        idxB = i;
+      }
+    }
+
+    if (idxA >= 0 && idxB >= 0 && idxA !== idxB) {
+      const merged = [...cachedClusters[idxA], ...cachedClusters[idxB]];
+      const nextClusters = cachedClusters.filter((_, i) => i !== idxA && i !== idxB);
+      nextClusters.push(merged);
+      nextClusters.sort((p, q) => q.length - p.length || p[0] - q[0]);
+      cachedClusters = nextClusters;
+
+      const keepName = a.name || b.name;
+      if (keepName) {
+        for (const m of merged) {
+          const fid = `${cachedFaceRefs[m].imageId}:${cachedFaceRefs[m].faceIndex}`;
+          activeLabels[fid] = keepName;
+        }
+      }
+    }
+  }
+
+  const next: Persisted = {
+    ...state,
+    labels: { ...activeLabels },
+    verdicts: { ...activeVerdicts },
+    clusters: cachedClusters.map(c => c.slice()),
+  };
   await saveState(next);
   return next;
 }

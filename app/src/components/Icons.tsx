@@ -1,5 +1,6 @@
 import React from 'react';
 import { Platform, View } from 'react-native';
+import Svg, { Path, Circle, Ellipse } from 'react-native-svg';
 
 import { colors } from '../theme/tokens';
 
@@ -10,9 +11,45 @@ type IconProps = {
   filled?: boolean;
 };
 
+function toRnSvg(
+  node: React.ReactNode,
+  defaults: {
+    fill: string;
+    stroke: string;
+    strokeWidth: number;
+  },
+  keyPrefix = 'svg'
+): React.ReactNode {
+  return React.Children.map(node, (child, idx) => {
+    if (!React.isValidElement(child)) return child;
+    const props = (child.props ?? {}) as Record<string, any>;
+    const key = child.key ?? `${keyPrefix}-${idx}`;
+    if (child.type === React.Fragment) {
+      return (
+        <React.Fragment key={key}>
+          {toRnSvg(props.children, defaults, String(key))}
+        </React.Fragment>
+      );
+    }
+    const common = {
+      ...props,
+      key,
+      fill: props.fill ?? defaults.fill,
+      stroke: props.stroke ?? defaults.stroke,
+      strokeWidth: props.strokeWidth ?? defaults.strokeWidth,
+      strokeLinecap: props.strokeLinecap ?? 'round',
+      strokeLinejoin: props.strokeLinejoin ?? 'round',
+    };
+    if (child.type === 'path') return <Path {...common} />;
+    if (child.type === 'circle') return <Circle {...common} />;
+    if (child.type === 'ellipse') return <Ellipse {...common} />;
+    return child;
+  });
+}
+
 function createSvgIcon(
   svgContent: (color: string, strokeWidth: number, filled: boolean) => React.ReactNode,
-  nativeFallback: (color: string, size: number, filled: boolean) => React.ReactNode
+  _nativeFallback: (color: string, size: number, filled: boolean) => React.ReactNode
 ) {
   return function Icon({ size = 20, color = colors.textPrimary, strokeWidth = 1.6, filled = false }: IconProps) {
     if (Platform.OS === 'web') {
@@ -34,9 +71,18 @@ function createSvgIcon(
       );
     }
     return (
-      <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
-        {nativeFallback(color, size, filled)}
-      </View>
+      <Svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill={filled ? color : 'none'}
+      >
+        {toRnSvg(svgContent(color, strokeWidth, filled), {
+          fill: filled ? color : 'none',
+          stroke: filled ? 'none' : color,
+          strokeWidth,
+        })}
+      </Svg>
     );
   };
 }

@@ -129,6 +129,20 @@ export const GalleryNative = {
     return base.sort((a, b) => b.dateTaken - a.dateTaken);
   },
 
+  listImagesPage: async (
+    limit: number,
+    offset: number
+  ): Promise<{ items: GalleryImage[]; hasMore: boolean }> => {
+    const all = await GalleryNative.listImages();
+    const items = all.slice(offset, offset + limit);
+    return { items, hasMore: offset + limit < all.length };
+  },
+
+  getMediaFingerprint: async (): Promise<string> => {
+    const all = await GalleryNative.listImages();
+    return `${all.length}`;
+  },
+
   decodeImage: async (_id: number, _maxEdge: number = DECODE_MAX_EDGE): Promise<DecodedImage> => {
     return { width: 100, height: 100, rgba: new Uint8Array(100 * 100 * 4) };
   },
@@ -147,6 +161,11 @@ export const GalleryNative = {
       if (val) return val;
       // Pre-seed default people state for instant preview on web
       if (name === "face_index.json") {
+        const vec = (weights: Record<number, number>) => {
+          const v = new Array(512).fill(0);
+          for (const [idx, val] of Object.entries(weights)) v[Number(idx)] = val;
+          return v;
+        };
         const initial = {
           labels: {
             "1:0": "Biranchi (You)",
@@ -159,7 +178,7 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["1:0"],
               dateTaken: Date.now() - 86400000 * 1,
               faces: [
-                { i: 0, bbox: [120, 100, 400, 480], embedding: new Array(512).fill(0.01) }
+                { i: 0, bbox: [120, 100, 400, 480], embedding: vec({ 0: 1 }) }
               ]
             },
             {
@@ -167,7 +186,7 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["2:0"],
               dateTaken: Date.now() - 86400000 * 3,
               faces: [
-                { i: 0, bbox: [150, 110, 420, 500], embedding: new Array(512).fill(0.05) }
+                { i: 0, bbox: [150, 110, 420, 500], embedding: vec({ 1: 1 }) }
               ]
             },
             {
@@ -175,7 +194,7 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["3:0"],
               dateTaken: Date.now() - 86400000 * 5,
               faces: [
-                { i: 0, bbox: [100, 90, 380, 460], embedding: new Array(512).fill(0.09) }
+                { i: 0, bbox: [100, 90, 380, 460], embedding: vec({ 2: 1 }) }
               ]
             },
             {
@@ -183,7 +202,8 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["4:0"],
               dateTaken: Date.now() - 86400000 * 8,
               faces: [
-                { i: 0, bbox: [110, 95, 390, 470], embedding: new Array(512).fill(0.15) }
+                // Borderline cosine distance (~0.68) to Biranchi so "Same person?" banner shows
+                { i: 0, bbox: [110, 95, 390, 470], embedding: vec({ 0: 0.32, 3: 0.947 }) }
               ]
             },
             {
@@ -191,7 +211,7 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["5:0"],
               dateTaken: Date.now() - 86400000 * 12,
               faces: [
-                { i: 0, bbox: [120, 100, 400, 480], embedding: new Array(512).fill(0.012) }
+                { i: 0, bbox: [120, 100, 400, 480], embedding: vec({ 0: 0.98, 4: 0.19 }) }
               ]
             },
             {
@@ -199,8 +219,8 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["6:0"],
               dateTaken: Date.now() - 86400000 * 15,
               faces: [
-                { i: 0, bbox: [80, 70, 240, 320], embedding: new Array(512).fill(0.011) }, // Biranchi
-                { i: 1, bbox: [300, 80, 460, 330], embedding: new Array(512).fill(0.052) }  // Alex Morgan
+                { i: 0, bbox: [80, 70, 240, 320], embedding: vec({ 0: 0.99, 5: 0.14 }) }, // Biranchi
+                { i: 1, bbox: [300, 80, 460, 330], embedding: vec({ 1: 0.99, 6: 0.14 }) }  // Alex Morgan
               ]
             },
             {
@@ -208,7 +228,7 @@ export const GalleryNative = {
               uri: DEMO_AVATARS["7:0"],
               dateTaken: Date.now() - 86400000 * 18,
               faces: [
-                { i: 0, bbox: [90, 85, 360, 430], embedding: new Array(512).fill(0.091) }  // Sarah Connor
+                { i: 0, bbox: [90, 85, 360, 430], embedding: vec({ 2: 0.99, 7: 0.14 }) }  // Sarah Connor
               ]
             },
             {

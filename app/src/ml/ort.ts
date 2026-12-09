@@ -27,6 +27,8 @@ const DET_OUTPUT_COUNT = 9;
 let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
 let sessionsPromise: Promise<{ det: ort.InferenceSession; rec: ort.InferenceSession }> | null = null;
+let activeInferenceCount = 0;
+let releasePending = false;
 
 async function sessions() {
   if (detSession && recSession) {
@@ -80,58 +82,116 @@ export type Face = {
  * embeddings already persisted in face_index.json — new ones would stop
  * cosine-matching the stored ones at THRESHOLD 0.65.
  */
+async function runDetector(
+  det: ort.InferenceSession,
+  blob: Float32Array,
+  iw: number,
+  ih: number,
+): Promise<Float32Array[]> {
+  const inputTensor = new ort.Tensor('float32', blob, [1, 3, ih, iw]);
+  let out: ort.InferenceSession.OnnxValueMapType | null = null;
+  try {
+    out = await det.run({ [det.inputNames[0]]: inputTensor });
+    const data: Float32Array[] = [];
+    for (let i = 0; i < DET_OUTPUT_COUNT; i++) {
+      data.push(Float32Array.from(out[det.outputNames[i]].data as Float32Array));
+    }
+    return data;
+  } finally {
+    (inputTensor as any).dispose?.();
+    if (out) {
+      for (const t of Object.values(out)) {
+        (t as any)?.dispose?.();
+      }
+    }
+  }
+}
+
+async function performRelease(): Promise<void> {
+  if (activeInferenceCount > 0) {
+    releasePending = true;
+    return;
+  }
+  releasePending = false;
+  const d = detSession;
+  const r = recSession;
+  detSession = null;
+  recSession = null;
+  sessionsPromise = null;
+  await Promise.all([
+    (d as any)?.release?.().catch?.(() => {}),
+    (r as any)?.release?.().catch?.(() => {}),
+  ]);
+}
+
+/**
+ * Release cached ONNX sessions to free native arena memory when idle/backgrounded.
+ * Defers actual release if an inference call is currently in flight.
+ */
+export async function releaseSessions(): Promise<void> {
+  await performRelease();
+}
+
 export async function facesIn(
   rgba: Uint8Array,
   width: number,
   height: number,
 ): Promise<Face[]> {
-  const { det, rec } = await sessions();
+  releasePending = false;
+  activeInferenceCount++;
+  try {
+    const { det, rec } = await sessions();
 
-  const boxes: Det[] = await detect(
-    rgba,
-    width,
-    height,
-    async (blob, iw, ih) => {
-      const out = await det.run({
-        [det.inputNames[0]]: new ort.Tensor('float32', blob, [1, 3, ih, iw]),
-      });
-      // Index by outputNames: the returned key order is not guaranteed.
-      const data: Float32Array[] = [];
-      for (let i = 0; i < DET_OUTPUT_COUNT; i++) {
-        data.push(Float32Array.from(out[det.outputNames[i]].data as Float32Array));
+    const boxes: Det[] = await detect(
+      rgba,
+      width,
+      height,
+      (blob, iw, ih) => runDetector(det, blob, iw, ih),
+    );
+
+    const faces: Face[] = [];
+    for (const b of boxes) {
+      const crop = alignCrop(rgba, width, height, b.kps);
+      const inputTensor = new ort.Tensor('float32', crop, [1, 3, 112, 112]);
+      let out: ort.InferenceSession.OnnxValueMapType | null = null;
+      try {
+        out = await rec.run({ [rec.inputNames[0]]: inputTensor });
+        const embedding = normalize(Float32Array.from(out[rec.outputNames[0]].data as Float32Array));
+        faces.push({ bbox: b.bbox, score: b.score, kps: b.kps, embedding });
+      } finally {
+        (inputTensor as any).dispose?.();
+        if (out) {
+          for (const t of Object.values(out)) {
+            (t as any)?.dispose?.();
+          }
+        }
       }
-      return data;
-    },
-  );
-
-  const faces: Face[] = [];
-  for (const b of boxes) {
-    const crop = alignCrop(rgba, width, height, b.kps);
-    const out = await rec.run({
-      [rec.inputNames[0]]: new ort.Tensor('float32', crop, [1, 3, 112, 112]),
-    });
-    const embedding = normalize(Float32Array.from(out[rec.outputNames[0]].data as Float32Array));
-    faces.push({ bbox: b.bbox, score: b.score, kps: b.kps, embedding });
+    }
+    return faces;
+  } finally {
+    activeInferenceCount = Math.max(0, activeInferenceCount - 1);
+    if (releasePending && activeInferenceCount === 0) {
+      void performRelease();
+    }
   }
-  return faces;
 }
 
 /** Face count without keeping embeddings, for a quick re-check. */
 export async function countFaces(rgba: Uint8Array, width: number, height: number): Promise<number> {
-  const { det } = await sessions();
-  return detect(
-    rgba,
-    width,
-    height,
-    async (blob, iw, ih) => {
-      const out = await det.run({
-        [det.inputNames[0]]: new ort.Tensor('float32', blob, [1, 3, ih, iw]),
-      });
-      const data: Float32Array[] = [];
-      for (let i = 0; i < DET_OUTPUT_COUNT; i++) {
-        data.push(Float32Array.from(out[det.outputNames[i]].data as Float32Array));
-      }
-      return data;
-    },
-  ).then(d => d.length);
+  releasePending = false;
+  activeInferenceCount++;
+  try {
+    const { det } = await sessions();
+    return await detect(
+      rgba,
+      width,
+      height,
+      (blob, iw, ih) => runDetector(det, blob, iw, ih),
+    ).then(d => d.length);
+  } finally {
+    activeInferenceCount = Math.max(0, activeInferenceCount - 1);
+    if (releasePending && activeInferenceCount === 0) {
+      void performRelease();
+    }
+  }
 }

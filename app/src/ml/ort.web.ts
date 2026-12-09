@@ -23,3 +23,5 @@ export async function facesIn(
     },
   ];
 }
+
+export async function releaseSessions(): Promise<void> {}

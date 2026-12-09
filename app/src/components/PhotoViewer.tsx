@@ -22,6 +22,12 @@ import { IconHeart, IconShare, IconDelete, IconBack } from './Icons';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
+const NativeGalleryVideoView: React.ComponentType<{ sourceUri?: string; style?: any }> | null =
+  Platform.OS === 'android'
+    ? // eslint-disable-next-line @typescript-eslint/no-var-requires
+      require('react-native').requireNativeComponent('GalleryVideoView')
+    : null;
+
 export type ViewerPhoto = {
   id: number;
   uri: string;
@@ -1071,6 +1077,14 @@ function PhotoViewer({
                     objectFit: 'contain',
                   },
                 })}
+              </View>
+            ) : currentPhoto.mediaType === 'video' && NativeGalleryVideoView ? (
+              <View style={styles.videoContainer}>
+                <NativeGalleryVideoView
+                  key={`native-vid-${currentPhoto.id}`}
+                  sourceUri={currentPhoto.uri}
+                  style={{ width: pageWidth, height: '100%' }}
+                />
               </View>
             ) : currentPhoto.mediaType === 'video' ? (
               <View style={styles.videoContainer}>

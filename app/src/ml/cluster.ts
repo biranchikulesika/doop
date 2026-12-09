@@ -27,6 +27,7 @@
  */
 
 import { cosineDistance } from './recognize';
+import { GalleryNative } from '../native/gallery';
 
 export type Cluster = number[];
 
@@ -104,12 +105,14 @@ export async function buildDistanceMatrixAsync(
     // the budget on a small library; checking per row keeps chunks bounded
     // without paying Date.now() per pair.
     if (Date.now() - chunkStart >= budgetMs) {
-      await new Promise(r => setTimeout(r, 0));
+      await yieldToUi();
       chunkStart = Date.now();
     }
   }
   return m;
 }
+
+const yieldToUi = (): Promise<void> => new Promise(r => setTimeout(r, 16));
 
 /**
  * Average-linkage merge over a precomputed distance matrix (mutated in place).
@@ -117,141 +120,183 @@ export async function buildDistanceMatrixAsync(
  * Williams bookkeeping is bounded in practice by the merge count: merges stop
  * as soon as the closest pair sits above the threshold.
  */
-export function linkage(m: DistMatrix, threshold: number): Cluster[] {
-  const n = m.n;
-  if (n === 0) {
-    return [];
-  }
-  if (n === 1) {
-    return [[0]];
-  }
+interface LinkageState {
+  m: DistMatrix;
+  n: number;
+  alive: Int32Array;
+  aliveCount: number;
+  members: number[][];
+  size: Int32Array;
+  nearest: Int32Array;
+  nearestDist: Float32Array;
+}
 
+function createLinkageState(m: DistMatrix): LinkageState {
+  const n = m.n;
   const alive = new Int32Array(n);
   for (let i = 0; i < n; i++) alive[i] = i;
-  let aliveCount = n;
-
   const members: number[][] = Array.from({ length: n }, (_, i) => [i]);
   const size = new Int32Array(n);
   size.fill(1);
+  return {
+    m,
+    n,
+    alive,
+    aliveCount: n,
+    members,
+    size,
+    nearest: new Int32Array(n),
+    nearestDist: new Float32Array(n),
+  };
+}
 
-  // nearest[i] = index of closest active cluster to i
-  const nearest = new Int32Array(n);
-  const nearestDist = new Float32Array(n);
-
-  for (let i = 0; i < n; i++) {
-    let bestD = Infinity;
-    let bestJ = -1;
-    for (let j = 0; j < n; j++) {
-      if (i === j) continue;
-      const d = get(m, i, j);
-      if (d < bestD) {
-        bestD = d;
-        bestJ = j;
-      }
+function initNearestRow(state: LinkageState, i: number): void {
+  const { m, n, nearest, nearestDist } = state;
+  let bestD = Infinity;
+  let bestJ = -1;
+  for (let j = 0; j < n; j++) {
+    if (i === j) continue;
+    const d = get(m, i, j);
+    if (d < bestD) {
+      bestD = d;
+      bestJ = j;
     }
-    nearest[i] = bestJ;
-    nearestDist[i] = bestD;
+  }
+  nearest[i] = bestJ;
+  nearestDist[i] = bestD;
+}
+
+function stepLinkage(state: LinkageState, threshold: number): boolean {
+  const { m, alive, members, size, nearest, nearestDist } = state;
+  let best = Infinity;
+  let bi = -1;
+  let bj = -1;
+  for (let k = 0; k < state.aliveCount; k++) {
+    const u = alive[k];
+    if (nearestDist[u] < best) {
+      best = nearestDist[u];
+      bi = u;
+      bj = nearest[u];
+    }
   }
 
-  while (aliveCount > 1) {
-    let best = Infinity;
-    let bi = -1;
-    let bj = -1;
-    for (let k = 0; k < aliveCount; k++) {
-      const u = alive[k];
-      if (nearestDist[u] < best) {
-        best = nearestDist[u];
-        bi = u;
-        bj = nearest[u];
-      }
-    }
+  if (best > threshold || bi === -1) {
+    return false;
+  }
 
-    if (best > threshold || bi === -1) {
+  const a = bi < bj ? bi : bj;
+  const b = bi < bj ? bj : bi;
+  const sa = size[a];
+  const sb = size[b];
+  const totalSize = sa + sb;
+
+  // Lance-Williams update for average linkage:
+  // D(a U b, other) = (sa * D(a, other) + sb * D(b, other)) / (sa + sb)
+  for (let k = 0; k < state.aliveCount; k++) {
+    const other = alive[k];
+    if (other === a || other === b) continue;
+    const d = (sa * get(m, a, other) + sb * get(m, b, other)) / totalSize;
+    set(m, a, other, d);
+  }
+
+  members[a].push(...members[b]);
+  size[a] = totalSize;
+
+  let bIdx = -1;
+  for (let k = 0; k < state.aliveCount; k++) {
+    if (alive[k] === b) {
+      bIdx = k;
       break;
     }
+  }
+  alive[bIdx] = alive[state.aliveCount - 1];
+  state.aliveCount--;
 
-    const a = bi < bj ? bi : bj;
-    const b = bi < bj ? bj : bi;
-    const sa = size[a];
-    const sb = size[b];
-    const totalSize = sa + sb;
-
-    // Lance-Williams update for average linkage:
-    // D(a U b, other) = (sa * D(a, other) + sb * D(b, other)) / (sa + sb)
-    // The half matrix makes the symmetric pair a single cell, so one set()
-    // keeps both directions in sync by construction.
-    for (let k = 0; k < aliveCount; k++) {
-      const other = alive[k];
-      if (other === a || other === b) continue;
-      const d = (sa * get(m, a, other) + sb * get(m, b, other)) / totalSize;
-      set(m, a, other, d);
+  let bestAD = Infinity;
+  let bestAJ = -1;
+  for (let k = 0; k < state.aliveCount; k++) {
+    const other = alive[k];
+    if (other === a) continue;
+    const d = get(m, a, other);
+    if (d < bestAD) {
+      bestAD = d;
+      bestAJ = other;
     }
+  }
+  nearest[a] = bestAJ;
+  nearestDist[a] = bestAD;
 
-    members[a].push(...members[b]);
-    size[a] = totalSize;
-
-    // Remove b from alive
-    let bIdx = -1;
-    for (let k = 0; k < aliveCount; k++) {
-      if (alive[k] === b) {
-        bIdx = k;
-        break;
-      }
-    }
-    alive[bIdx] = alive[aliveCount - 1];
-    aliveCount--;
-
-    // Update nearest for a
-    let bestAD = Infinity;
-    let bestAJ = -1;
-    for (let k = 0; k < aliveCount; k++) {
-      const other = alive[k];
-      if (other === a) continue;
-      const d = get(m, a, other);
-      if (d < bestAD) {
-        bestAD = d;
-        bestAJ = other;
-      }
-    }
-    nearest[a] = bestAJ;
-    nearestDist[a] = bestAD;
-
-    // Update any cluster whose nearest was a or b
-    for (let k = 0; k < aliveCount; k++) {
-      const other = alive[k];
-      if (other === a) continue;
-      if (nearest[other] === a || nearest[other] === b) {
-        let bestOD = Infinity;
-        let bestOJ = -1;
-        for (let l = 0; l < aliveCount; l++) {
-          const cand = alive[l];
-          if (cand === other) continue;
-          const d = get(m, other, cand);
-          if (d < bestOD) {
-            bestOD = d;
-            bestOJ = cand;
-          }
+  for (let k = 0; k < state.aliveCount; k++) {
+    const other = alive[k];
+    if (other === a) continue;
+    if (nearest[other] === a || nearest[other] === b) {
+      let bestOD = Infinity;
+      let bestOJ = -1;
+      for (let l = 0; l < state.aliveCount; l++) {
+        const cand = alive[l];
+        if (cand === other) continue;
+        const d = get(m, other, cand);
+        if (d < bestOD) {
+          bestOD = d;
+          bestOJ = cand;
         }
-        nearest[other] = bestOJ;
-        nearestDist[other] = bestOD;
-      } else {
-        const d = get(m, other, a);
-        if (d < nearestDist[other]) {
-          nearestDist[other] = d;
-          nearest[other] = a;
-        }
+      }
+      nearest[other] = bestOJ;
+      nearestDist[other] = bestOD;
+    } else {
+      const d = get(m, other, a);
+      if (d < nearestDist[other]) {
+        nearestDist[other] = d;
+        nearest[other] = a;
       }
     }
   }
 
-  // Biggest group first, ties broken by lowest member index, to match the
-  // ordering ml/cluster.py prints.
+  return true;
+}
+
+function finalizeClusters(state: LinkageState): Cluster[] {
   const clusters: Cluster[] = [];
-  for (let k = 0; k < aliveCount; k++) {
-    clusters.push(members[alive[k]].sort((x, y) => x - y));
+  for (let k = 0; k < state.aliveCount; k++) {
+    clusters.push(state.members[state.alive[k]].sort((x, y) => x - y));
   }
   clusters.sort((p, q) => q.length - p.length || p[0] - q[0]);
   return clusters;
+}
+
+export function linkage(m: DistMatrix, threshold: number): Cluster[] {
+  if (m.n === 0) return [];
+  if (m.n === 1) return [[0]];
+  const state = createLinkageState(m);
+  for (let i = 0; i < state.n; i++) initNearestRow(state, i);
+  while (state.aliveCount > 1 && stepLinkage(state, threshold)) {}
+  return finalizeClusters(state);
+}
+
+/** Time-sliced average linkage so large libraries do not freeze the JS thread. */
+export async function linkageAsync(
+  m: DistMatrix,
+  threshold: number,
+  budgetMs = 8,
+): Promise<Cluster[]> {
+  if (m.n === 0) return [];
+  if (m.n === 1) return [[0]];
+  const state = createLinkageState(m);
+  let chunkStart = Date.now();
+  for (let i = 0; i < state.n; i++) {
+    initNearestRow(state, i);
+    if (Date.now() - chunkStart >= budgetMs) {
+      await yieldToUi();
+      chunkStart = Date.now();
+    }
+  }
+  while (state.aliveCount > 1 && stepLinkage(state, threshold)) {
+    if (Date.now() - chunkStart >= budgetMs) {
+      await yieldToUi();
+      chunkStart = Date.now();
+    }
+  }
+  return finalizeClusters(state);
 }
 
 /**
@@ -291,6 +336,12 @@ export async function clusterFacesAsync(
   budgetMs = 8,
 ): Promise<Cluster[]> {
   if (embeddings.length === 0) return [];
+  try {
+    const nativeResult = await GalleryNative.clusterEmbeddings(embeddings, threshold);
+    if (nativeResult) return nativeResult;
+  } catch {
+    // Fall back to time-sliced JS clustering if native path is unavailable.
+  }
   const m = await buildDistanceMatrixAsync(embeddings, budgetMs);
-  return linkage(m, threshold);
+  return linkageAsync(m, threshold, budgetMs);
 }
