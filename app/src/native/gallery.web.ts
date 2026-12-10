@@ -158,7 +158,40 @@ export const GalleryNative = {
   readText: async (name: string): Promise<string | null> => {
     try {
       const val = localStorage.getItem(`facegallery_${name}`);
-      if (val) return val;
+      if (val) {
+        if (name === "face_index.json") {
+          try {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed?.images)) {
+              let cleaned = false;
+              for (const img of parsed.images) {
+                if (!Array.isArray(img?.faces)) continue;
+                const filtered = img.faces.filter((f: any) => {
+                  const e = f?.embedding;
+                  const isOldWebMock =
+                    Array.isArray(e) &&
+                    e.length === 512 &&
+                    Math.abs(e[0] - 0.01) < 1e-6 &&
+                    Math.abs(e[1] - 0.01) < 1e-6 &&
+                    Math.abs(e[511] - 0.01) < 1e-6;
+                  if (isOldWebMock) cleaned = true;
+                  return !isOldWebMock;
+                });
+                img.faces = filtered;
+              }
+              if (cleaned) {
+                delete parsed.clusters;
+                const next = JSON.stringify(parsed);
+                localStorage.setItem(`facegallery_${name}`, next);
+                return next;
+              }
+            }
+          } catch {
+            // Fall through and return raw value if JSON parse fails.
+          }
+        }
+        return val;
+      }
       // Pre-seed default people state for instant preview on web
       if (name === "face_index.json") {
         const vec = (weights: Record<number, number>) => {

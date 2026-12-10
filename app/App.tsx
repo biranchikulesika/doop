@@ -11,10 +11,8 @@ import {
   FlatList,
   Image,
   Keyboard,
-  KeyboardAvoidingView,
   LayoutAnimation,
   Modal,
-  PanResponder,
   Platform,
   ScrollView,
   StatusBar,
@@ -35,6 +33,7 @@ import {
 import { GalleryNative, type GalleryImage, type DecodedImage } from './src/native/gallery';
 import { facesIn, releaseSessions } from './src/ml/ort';
 import { type ViewerFacePerson } from './src/components/PhotoViewer';
+import { ZoomablePhotoGrid } from './src/components/ZoomablePhotoGrid';
 const PhotoViewer = React.lazy(() => import('./src/components/PhotoViewer'));
 const idKeyExtractor = (item: { id: string }) => item.id;
 import { colors, radii, spacing, typography, webGlass } from './src/theme/tokens';
@@ -117,7 +116,6 @@ type GallerySectionItem = GallerySectionHeaderItem | GallerySectionRowItem;
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GRID_GAP = 1.5;
 const PICTURE_ITEM_SIZE_4 = (SCREEN_WIDTH - GRID_GAP * 3) / 4;
-const PICTURE_ITEM_SIZE_3 = (SCREEN_WIDTH - GRID_GAP * 2) / 3;
 const EMPTY_NAMES: string[] = [];
 
 const MONTH_NAMES = [
@@ -548,7 +546,6 @@ type PersonGridCardProps = {
   cardWidth: number;
   cardHeight: number;
   onSelect: (p: Person) => void;
-  onRename: (p: Person) => void;
 };
 
 const PersonGridCard = React.memo(function PersonGridCard({
@@ -557,7 +554,6 @@ const PersonGridCard = React.memo(function PersonGridCard({
   cardWidth,
   cardHeight,
   onSelect,
-  onRename,
 }: PersonGridCardProps) {
   return (
     <View style={[styles.personGridItem, { width: cardWidth }]}>
@@ -576,19 +572,11 @@ const PersonGridCard = React.memo(function PersonGridCard({
           </View>
         )}
         {item.name ? (
-          <TouchableOpacity
-            activeOpacity={0.65}
-            onPress={e => {
-              e.stopPropagation?.();
-              onRename(item);
-            }}
-            hitSlop={{ top: 6, bottom: 6, left: 10, right: 10 }}
-            style={styles.personCardOverlay}
-          >
+          <View style={styles.personCardOverlay} pointerEvents="none">
             <Text style={styles.personNameText} numberOfLines={1}>
               {item.name}
             </Text>
-          </TouchableOpacity>
+          </View>
         ) : null}
       </TouchableOpacity>
     </View>
@@ -639,6 +627,7 @@ function GalleryMain() {
   const lastMediaFingerprintRef = useRef<string | null>(null);
   const isScrollingRef = useRef(false);
   const deferredAiStateRef = useRef<Persisted | null>(null);
+  const deferredDbPeopleRef = useRef<Person[] | null>(null);
   // Throttle for the scanning indicator: one setState per photo over a
   // 6000-photo pass is hundreds of renders a minute of pure progress-bar churn.
   const lastProgressAtRef = useRef(0);
@@ -704,6 +693,23 @@ function GalleryMain() {
   const [keyboardOffset, setKeyboardOffset] = useState(0);
 
   useEffect(() => {
+    if (Platform.OS === 'web') {
+      const vv = typeof window !== 'undefined' ? window.visualViewport : undefined;
+      if (!vv) return;
+      const updateWebKeyboard = () => {
+        const offset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+        // Ignore minor browser-chrome / zoom changes; soft keyboards are > 80px.
+        setKeyboardOffset(offset > 80 ? offset : 0);
+      };
+      updateWebKeyboard();
+      vv.addEventListener('resize', updateWebKeyboard);
+      vv.addEventListener('scroll', updateWebKeyboard);
+      return () => {
+        vv.removeEventListener('resize', updateWebKeyboard);
+        vv.removeEventListener('scroll', updateWebKeyboard);
+      };
+    }
+
     const onShow = (e: any) => {
       const h = e?.endCoordinates?.height || 0;
       const screenY = e?.endCoordinates?.screenY;
@@ -762,6 +768,7 @@ function GalleryMain() {
 
   // Navigation & Overlays
   const [selectedPerson, setSelectedPerson] = useState<Person | null>(null);
+  const [personHeaderHeight, setPersonHeaderHeight] = useState(0);
   const [selectedAlbum, setSelectedAlbum] = useState<{ id: string; title: string; photos: PhotoItem[] } | null>(null);
   const [editingPerson, setEditingPerson] = useState<Person | null>(null);
   const [nameDraft, setNameDraft] = useState('');
@@ -810,12 +817,10 @@ function GalleryMain() {
     previewPhotos.length > 0 || selectedPerson || selectedAlbum || isSearchActive
   );
 
-  // Pinch-to-zoom grid state for Pictures tab:
+  // Pinch-to-zoom grid state shared across Pictures, Person detail, and Album detail:
   // 2 (editorial collage), 3 (compact collage), 4 (default), 6 (weekly), 8 (monthly), 12 (yearly).
   const { width: winWidth } = useWindowDimensions();
   const [gridZoomIndex, setGridZoomIndex] = useState<number>(2);
-  const [isPinchingGrid, setIsPinchingGrid] = useState(false);
-  const pinchGridRef = useRef({ active: false, startDist: 0, wheelCooldown: 0 });
   const gridPinchOpacity = useRef(new Animated.Value(1)).current;
 
   const picturesColumns = GRID_ZOOM_LEVELS[gridZoomIndex];
@@ -896,39 +901,6 @@ function GalleryMain() {
       }),
     [scrollY]
   );
-
-  const [isScrubbing, setIsScrubbing] = useState(false);
-  const [scrubberDate, setScrubberDate] = useState('');
-  const picturesListRef = useRef<any>(null);
-  const scrubberY = useRef(new Animated.Value(0)).current;
-  const scrubberOpacity = useRef(new Animated.Value(0)).current;
-  const isScrubbingRef = useRef(false);
-  const currentScrubberYRef = useRef(0);
-  const startScrubberYRef = useRef(0);
-  const lastScrubberDateRef = useRef('');
-  const scrubberHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const scrubberTrackHeight = Math.max(
-    120,
-    windowHeight - (topInset + 56) - (Math.max(bottomInset, 12) + 84) - 42
-  );
-  const scrubberTrackRef = useRef(scrubberTrackHeight);
-  scrubberTrackRef.current = scrubberTrackHeight;
-
-  const scrubberVisibleRef = useRef(false);
-
-  const scheduleScrubberHide = useCallback(() => {
-    if (scrubberHideTimerRef.current) clearTimeout(scrubberHideTimerRef.current);
-    scrubberHideTimerRef.current = setTimeout(() => {
-      if (!isScrubbingRef.current) {
-        scrubberVisibleRef.current = false;
-        Animated.timing(scrubberOpacity, {
-          toValue: 0,
-          duration: 240,
-          useNativeDriver: true,
-        }).start();
-      }
-    }, 1100);
-  }, [scrubberOpacity]);
 
   useEffect(() => {
     scrollY.setValue(0);
@@ -1044,15 +1016,20 @@ function GalleryMain() {
                 );
                 newFacesSinceCluster += faces.length;
 
-                if (newFacesSinceCluster >= 32) {
+                if (newFacesSinceCluster >= 6 || (processed % 15 === 0 && newFacesSinceCluster > 0)) {
                   newFacesSinceCluster = 0;
                   await GalleryNative.clusterFromDb(THRESHOLD);
                   const freshPeople = await GalleryNative.getPeopleFromDb();
-                  if (!isScrollingRef.current) setDbPeople(freshPeople);
+                  if (isScrollingRef.current) {
+                    deferredDbPeopleRef.current = freshPeople;
+                  } else {
+                    deferredDbPeopleRef.current = null;
+                    setDbPeople(freshPeople);
+                  }
                 }
 
-                let pauseMs = processed % 20 === 0 ? 1500 : 250;
-                if (processed % 20 === 0) {
+                let pauseMs = processed % 25 === 0 ? 600 : 80;
+                if (processed % 25 === 0) {
                   try {
                     const health = await GalleryNative.getDeviceHealth();
                     if (!health.isCharging && health.batteryPct < 15) {
@@ -1224,7 +1201,10 @@ function GalleryMain() {
         if (Platform.OS === 'android') {
           const mig = await GalleryNative.syncMediaAndMigrate();
           let ppl = await GalleryNative.getPeopleFromDb();
-          if (ppl.length === 0 && mig.facesImported > 0) {
+          if (!cancelled && ppl.length > 0) setDbPeople(ppl);
+          // Re-cluster on startup if legacy faces were imported or no people exist yet
+          // (or to pick up any unclustered faces saved before an earlier interruption).
+          if (mig.facesImported > 0 || ppl.length === 0) {
             await GalleryNative.clusterFromDb(THRESHOLD);
             ppl = await GalleryNative.getPeopleFromDb();
           }
@@ -1573,34 +1553,6 @@ function GalleryMain() {
     setEditingPerson(p);
   };
 
-  /** Existing names in the library, most-used first, excluding the one being edited. */
-  const renameSuggestions = useMemo(() => {
-    if (!editingPerson) return [];
-    const currentId = editingPerson.id;
-    const counts = new Map<string, { count: number; photoCount: number }>();
-    for (const p of allPeople) {
-      if (p.id === currentId || !p.name) continue;
-      const key = p.name.trim();
-      if (!key) continue;
-      const prev = counts.get(key);
-      if (prev) prev.count += 1;
-      else counts.set(key, { count: 1, photoCount: p.photos.length });
-    }
-    return [...counts.entries()]
-      .sort((a, b) => b[1].count - a[1].count)
-      .slice(0, 6)
-      .map(([name]) => name);
-  }, [allPeople, editingPerson]);
-
-  /** Apply a suggestion immediately - no need to tap Save afterwards. */
-  const handlePickSuggestion = useCallback(
-    (name: string) => {
-      nameDraftRef.current = name;
-      setNameDraft(name);
-    },
-    []
-  );
-
   // Rename the label only. It is a cheap local write and the clustered
   // person objects are reused (their `name` field is derived in `people()`
   // from the label map), so re-rendering the whole app for a saved name is
@@ -1668,7 +1620,19 @@ function GalleryMain() {
   );
 
   const photoMetaMap = useMemo(() => {
-    const map = new Map<number, { dateTaken?: number; uri: string; thumbUri?: string; location?: string }>();
+    const map = new Map<
+      number,
+      {
+        dateTaken?: number;
+        uri: string;
+        thumbUri?: string;
+        location?: string;
+        width?: number;
+        height?: number;
+        mediaType?: 'image' | 'video';
+        durationMs?: number;
+      }
+    >();
     for (const img of state?.images || []) {
       map.set(img.id, {
         dateTaken: img.dateTaken,
@@ -1682,6 +1646,10 @@ function GalleryMain() {
         uri: g.uri,
         thumbUri: g.thumbUri,
         location: g.location,
+        width: g.width,
+        height: g.height,
+        mediaType: g.mediaType,
+        durationMs: g.durationMs,
       });
     }
     return map;
@@ -1725,183 +1693,10 @@ function GalleryMain() {
     return groupPhotosByDate(normalizedPictures, picturesColumns, picturesGranularity, w, true);
   }, [normalizedPictures, picturesColumns, picturesGranularity, winWidth]);
 
-  const picturesLayout = useMemo(() => {
-    const offsets = new Array<number>(picturesSectionItems.length);
-    const lengths = new Array<number>(picturesSectionItems.length);
-    const headerTitles = new Array<string>(picturesSectionItems.length);
-    const headerTimestamps = new Array<number>(picturesSectionItems.length);
-    const yearOffsets: { year: number; offsetY: number }[] = [];
-    const seenYears = new Set<number>();
-    let y = 0;
-    let currentHeader = '';
-    let currentTs = 0;
-    for (let i = 0; i < picturesSectionItems.length; i++) {
-      const it = picturesSectionItems[i];
-      if (it.type === 'header') {
-        currentHeader = it.title;
-        currentTs = it.timestamp ?? 0;
-        if (currentTs > 0) {
-          const yr = new Date(currentTs).getFullYear();
-          if (!seenYears.has(yr)) {
-            seenYears.add(yr);
-            yearOffsets.push({ year: yr, offsetY: y });
-          }
-        }
-      }
-      headerTitles[i] = currentHeader;
-      headerTimestamps[i] = currentTs;
-      const len =
-        it.type === 'header'
-          ? 48
-          : Math.round((it.rowHeight ?? picturesTileSize) + GRID_GAP);
-      offsets[i] = y;
-      lengths[i] = len;
-      y += len;
-    }
-    return {
-      offsets,
-      lengths,
-      headerTitles,
-      headerTimestamps,
-      yearOffsets,
-      totalHeight: y + contentTopPadding + 110,
-    };
-  }, [picturesSectionItems, picturesTileSize, contentTopPadding]);
-
-  const scrubberYearMarkers = useMemo(() => {
-    const maxScroll = Math.max(1, picturesLayout.totalHeight - windowHeight);
-    if (maxScroll <= 1 || picturesLayout.yearOffsets.length === 0) return [];
-    const markers: { year: number; top: number }[] = [];
-    const MIN_YEAR_GAP = 26;
-    let lastTop = -MIN_YEAR_GAP;
-    for (const item of picturesLayout.yearOffsets) {
-      const scrollTarget = item.offsetY === 0 ? 0 : item.offsetY + contentTopPadding;
-      const ratio = Math.max(0, Math.min(1, scrollTarget / maxScroll));
-      const top = ratio * scrubberTrackHeight;
-      if (top - lastTop >= MIN_YEAR_GAP) {
-        markers.push({ year: item.year, top });
-        lastTop = top;
-      }
-    }
-    return markers;
-  }, [picturesLayout, windowHeight, scrubberTrackHeight, contentTopPadding]);
-
-  const picturesLayoutRef = useRef(picturesLayout);
-  picturesLayoutRef.current = picturesLayout;
-  const windowHeightRef = useRef(windowHeight);
-  windowHeightRef.current = windowHeight;
-
-  const getDateAtScrollOffset = useCallback((offsetY: number): string => {
-    const { offsets, headerTitles, headerTimestamps } = picturesLayoutRef.current;
-    if (offsets.length === 0) return '';
-    const adj = Math.max(0, offsetY - contentTopPadding);
-    let lo = 0;
-    let hi = offsets.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (offsets[mid] <= adj) lo = mid;
-      else hi = mid - 1;
-    }
-    return formatScrubberLabel(
-      headerTimestamps[lo],
-      headerTitles[lo] || '',
-      picturesGranularity,
-    );
-  }, [contentTopPadding, picturesGranularity]);
-
-  const onPicturesScroll = useMemo(
-    () =>
-      Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
-        useNativeDriver: Platform.OS !== 'web',
-        listener: (e: any) => {
-          if (isScrubbingRef.current) return;
-          const y = e?.nativeEvent?.contentOffset?.y ?? 0;
-          const maxScroll = Math.max(
-            1,
-            picturesLayoutRef.current.totalHeight - windowHeightRef.current
-          );
-          if (maxScroll <= 1) return;
-          const ratio = Math.max(0, Math.min(1, y / maxScroll));
-          const nextY = ratio * scrubberTrackRef.current;
-          currentScrubberYRef.current = nextY;
-          scrubberY.setValue(nextY);
-          if (y > 40) {
-            if (!scrubberVisibleRef.current) {
-              scrubberVisibleRef.current = true;
-              scrubberOpacity.setValue(1);
-            }
-            scheduleScrubberHide();
-          }
-        },
-      }),
-    [scrollY, scrubberY, scrubberOpacity, scheduleScrubberHide]
-  );
-
-  const scrubberPan = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: () => true,
-        onPanResponderGrant: () => {
-          if (scrubberHideTimerRef.current) clearTimeout(scrubberHideTimerRef.current);
-          isScrubbingRef.current = true;
-          setIsScrubbing(true);
-          scrubberOpacity.setValue(1);
-          startScrubberYRef.current = currentScrubberYRef.current;
-          const maxScroll = Math.max(
-            1,
-            picturesLayoutRef.current.totalHeight - windowHeightRef.current
-          );
-          const ratio = Math.max(
-            0,
-            Math.min(1, currentScrubberYRef.current / Math.max(1, scrubberTrackRef.current))
-          );
-          const title = getDateAtScrollOffset(ratio * maxScroll);
-          lastScrubberDateRef.current = title;
-          setScrubberDate(title);
-        },
-        onPanResponderMove: (_evt, gs) => {
-          const trackH = Math.max(1, scrubberTrackRef.current);
-          const nextY = Math.max(0, Math.min(trackH, startScrubberYRef.current + gs.dy));
-          currentScrubberYRef.current = nextY;
-          scrubberY.setValue(nextY);
-          const maxScroll = Math.max(
-            1,
-            picturesLayoutRef.current.totalHeight - windowHeightRef.current
-          );
-          const scrollOffset = (nextY / trackH) * maxScroll;
-          picturesListRef.current?.scrollToOffset({
-            offset: scrollOffset,
-            animated: false,
-          });
-          const title = getDateAtScrollOffset(scrollOffset);
-          if (title !== lastScrubberDateRef.current) {
-            lastScrubberDateRef.current = title;
-            setScrubberDate(title);
-          }
-        },
-        onPanResponderRelease: () => {
-          isScrubbingRef.current = false;
-          setIsScrubbing(false);
-          scheduleScrubberHide();
-        },
-        onPanResponderTerminationRequest: () => false,
-        onPanResponderTerminate: () => {
-          isScrubbingRef.current = false;
-          setIsScrubbing(false);
-          scheduleScrubberHide();
-        },
-      }),
-    [scrubberY, scrubberOpacity, getDateAtScrollOffset, scheduleScrubberHide]
-  );
-
-  const getPicturesItemLayout = useCallback(
-    (_: ArrayLike<GallerySectionItem> | null | undefined, index: number) => ({
-      length: picturesLayout.lengths[index] ?? 0,
-      offset: picturesLayout.offsets[index] ?? 0,
-      index,
-    }),
-    [picturesLayout]
+  const formatPicturesScrubberDate = useCallback(
+    (ts: number | undefined, fallbackTitle: string) =>
+      formatScrubberLabel(ts, fallbackTitle, picturesGranularity),
+    [picturesGranularity]
   );
 
   const handlePicturesScrollStart = useCallback(() => {
@@ -1914,6 +1709,11 @@ function GalleryMain() {
     if (pending) {
       deferredAiStateRef.current = null;
       setState(pending);
+    }
+    const pendingDb = deferredDbPeopleRef.current;
+    if (pendingDb) {
+      deferredDbPeopleRef.current = null;
+      setDbPeople(pendingDb);
     }
   }, []);
 
@@ -1937,13 +1737,25 @@ function GalleryMain() {
         id: ph.imageId,
         uri: originalUri,
         thumbUri: displayThumb,
+        width: meta?.width,
+        height: meta?.height,
         dateTaken: meta?.dateTaken,
         location: meta?.location,
+        mediaType: meta?.mediaType,
+        durationMs: meta?.durationMs,
       });
     }
 
-    return groupPhotosByDate(items, 3);
-  }, [selectedPerson, photoMetaMap, thumbs]);
+    items.sort((a, b) => {
+      const da = a.dateTaken || 0;
+      const db = b.dateTaken || 0;
+      if (db !== da) return db - da;
+      return b.id - a.id;
+    });
+
+    const w = winWidth > 0 ? winWidth : SCREEN_WIDTH;
+    return groupPhotosByDate(items, picturesColumns, picturesGranularity, w, true);
+  }, [selectedPerson, photoMetaMap, thumbs, picturesColumns, picturesGranularity, winWidth]);
 
   const selectedAlbumSectionItems = useMemo(() => {
     if (!selectedAlbum) return [];
@@ -1953,12 +1765,23 @@ function GalleryMain() {
         id: p.id,
         uri: p.uri,
         thumbUri: p.thumbUri || (Platform.OS === 'android' ? `content://com.app.gallery.thumb/${p.id}` : p.uri),
+        width: p.width ?? meta?.width,
+        height: p.height ?? meta?.height,
         dateTaken: p.dateTaken ?? meta?.dateTaken,
         location: (p as any).location ?? meta?.location,
+        mediaType: p.mediaType ?? meta?.mediaType,
+        durationMs: p.durationMs ?? meta?.durationMs,
       };
     });
-    return groupPhotosByDate(items, 3);
-  }, [selectedAlbum, photoMetaMap]);
+    items.sort((a, b) => {
+      const da = a.dateTaken || 0;
+      const db = b.dateTaken || 0;
+      if (db !== da) return db - da;
+      return b.id - a.id;
+    });
+    const w = winWidth > 0 ? winWidth : SCREEN_WIDTH;
+    return groupPhotosByDate(items, picturesColumns, picturesGranularity, w, true);
+  }, [selectedAlbum, photoMetaMap, picturesColumns, picturesGranularity, winWidth]);
 
   // ---- Photo viewer (SCREEN 3): open, heart, share, delete ----------------
   const handlePhotoPress = useCallback(
@@ -2074,21 +1897,6 @@ function GalleryMain() {
     [handlePhotoPress]
   );
 
-  const renderGalleryItem3 = useCallback(
-    ({ item }: { item: GallerySectionItem }) =>
-      item.type === 'header' ? (
-        <DateSectionHeader item={item} />
-      ) : (
-        <GalleryPhotoRow
-          item={item}
-          itemSize={PICTURE_ITEM_SIZE_3}
-          gap={GRID_GAP}
-          onPress={handlePhotoPress}
-        />
-      ),
-    [handlePhotoPress]
-  );
-
   const renderPersonItem = useCallback(
     ({ item }: { item: Person }) => (
       <PersonGridCard
@@ -2097,10 +1905,9 @@ function GalleryMain() {
         cardWidth={personCardWidth}
         cardHeight={personCardHeight}
         onSelect={setSelectedPerson}
-        onRename={handleOpenRename}
       />
     ),
-    [thumbs, personCardWidth, personCardHeight, handleOpenRename]
+    [thumbs, personCardWidth, personCardHeight]
   );
 
   const ambiguousPair = useMemo(
@@ -2204,85 +2011,25 @@ function GalleryMain() {
       {/* Main Viewport */}
       <View style={styles.mainViewport}>
         {/* ================= TAB 1: PICTURES ================= */}
-        <View
-          style={[styles.tabContainer, activeMainTab !== 'pictures' && styles.hiddenTab]}
-          onTouchStart={e => {
-            const t = e.nativeEvent.touches;
-            if (t && t.length === 2) {
-              pinchGridRef.current.active = true;
-              pinchGridRef.current.startDist = Math.hypot(
-                t[1].pageX - t[0].pageX,
-                t[1].pageY - t[0].pageY
-              );
-              setIsPinchingGrid(true);
-            }
-          }}
-          onTouchMove={e => {
-            const t = e.nativeEvent.touches;
-            if (!t || t.length < 2) return;
-            const d = Math.hypot(t[1].pageX - t[0].pageX, t[1].pageY - t[0].pageY);
-            if (!pinchGridRef.current.active || pinchGridRef.current.startDist <= 0) {
-              pinchGridRef.current.active = true;
-              pinchGridRef.current.startDist = d;
-              setIsPinchingGrid(true);
-              return;
-            }
-            const ratio = d / pinchGridRef.current.startDist;
-            if (ratio > 1.2) {
-              stepGridZoom(-1);
-              pinchGridRef.current.startDist = d;
-            } else if (ratio < 0.83) {
-              stepGridZoom(1);
-              pinchGridRef.current.startDist = d;
-            }
-          }}
-          onTouchEnd={e => {
-            if ((!e.nativeEvent.touches || e.nativeEvent.touches.length < 2) && pinchGridRef.current.active) {
-              pinchGridRef.current.active = false;
-              setIsPinchingGrid(false);
-            }
-          }}
-          onTouchCancel={() => {
-            if (pinchGridRef.current.active) {
-              pinchGridRef.current.active = false;
-              setIsPinchingGrid(false);
-            }
-          }}
-          {...(Platform.OS === 'web'
-            ? ({
-                onWheel: (e: any) => {
-                  if (!e?.ctrlKey) return;
-                  e.preventDefault?.();
-                  const now = Date.now();
-                  if (now - pinchGridRef.current.wheelCooldown < 220) return;
-                  if (Math.abs(e.deltaY) < 4) return;
-                  pinchGridRef.current.wheelCooldown = now;
-                  stepGridZoom(e.deltaY < 0 ? -1 : 1);
-                },
-              } as any)
-            : {})}
-        >
-          <Animated.View style={{ flex: 1, opacity: gridPinchOpacity }}>
-            <Animated.FlatList<GallerySectionItem>
-              ref={picturesListRef}
-              data={picturesSectionItems}
-              keyExtractor={idKeyExtractor}
-              getItemLayout={getPicturesItemLayout}
-              showsVerticalScrollIndicator={false}
-              scrollEnabled={!isPinchingGrid}
-              onScroll={onPicturesScroll}
-              onScrollBeginDrag={handlePicturesScrollStart}
-              onMomentumScrollBegin={handlePicturesScrollStart}
-              onScrollEndDrag={handlePicturesScrollEnd}
-              onMomentumScrollEnd={handlePicturesScrollEnd}
-              scrollEventThrottle={16}
-              overScrollMode="always"
-              contentContainerStyle={picturesContentStyle}
-              initialNumToRender={12}
-              maxToRenderPerBatch={8}
-              windowSize={3}
-              updateCellsBatchingPeriod={30}
-              removeClippedSubviews={Platform.OS === 'android'}
+        <View style={[styles.tabContainer, activeMainTab !== 'pictures' && styles.hiddenTab]}>
+          <ZoomablePhotoGrid<GallerySectionItem>
+            sections={picturesSectionItems}
+            tileSize={picturesTileSize}
+            gap={GRID_GAP}
+            gridPinchOpacity={gridPinchOpacity}
+            onStepZoom={stepGridZoom}
+            renderItem={renderPicturesItem}
+            formatScrubberDate={formatPicturesScrubberDate}
+            contentContainerStyle={picturesContentStyle}
+            contentTopPadding={contentTopPadding}
+            contentBottomPadding={110}
+            scrubberTopOffset={topInset + 56}
+            scrubberBottomOffset={Math.max(bottomInset, 12) + 84}
+            onScrollY={scrollY}
+            onScrollBeginDrag={handlePicturesScrollStart}
+            onMomentumScrollBegin={handlePicturesScrollStart}
+            onScrollEndDrag={handlePicturesScrollEnd}
+            onMomentumScrollEnd={handlePicturesScrollEnd}
             ListEmptyComponent={
               <View style={styles.emptyContainer}>
                 {status.kind === 'error' ? (
@@ -2311,62 +2058,7 @@ function GalleryMain() {
                 )}
               </View>
             }
-            renderItem={renderPicturesItem}
           />
-          </Animated.View>
-
-          {picturesLayout.totalHeight > windowHeight * 1.25 && (
-            <Animated.View
-              style={[
-                styles.scrubberTrack,
-                {
-                  top: topInset + 56,
-                  bottom: Math.max(bottomInset, 12) + 84,
-                  opacity: scrubberOpacity,
-                },
-              ]}
-              pointerEvents="box-none"
-            >
-              {isScrubbing &&
-                scrubberYearMarkers.map(m => (
-                  <View
-                    key={m.year}
-                    pointerEvents="none"
-                    style={[styles.scrubberYearPill, { top: m.top + 11 }]}
-                  >
-                    <Text style={styles.scrubberYearText} numberOfLines={1}>
-                      {m.year}
-                    </Text>
-                  </View>
-                ))}
-              {isScrubbing && scrubberDate ? (
-                <Animated.View
-                  pointerEvents="none"
-                  style={[
-                    styles.scrubberDatePill,
-                    scrubberYearMarkers.length > 0 && styles.scrubberDatePillOffset,
-                    { transform: [{ translateY: scrubberY }] },
-                  ]}
-                >
-                  <Text style={styles.scrubberDateText} numberOfLines={1}>
-                    {scrubberDate}
-                  </Text>
-                </Animated.View>
-              ) : null}
-              <Animated.View
-                style={[
-                  styles.scrubberHandleWrap,
-                  { transform: [{ translateY: scrubberY }] },
-                ]}
-                hitSlop={{ top: 14, bottom: 14, left: 16, right: 12 }}
-                {...scrubberPan.panHandlers}
-              >
-                <View style={styles.scrubberThumb}>
-                  <View style={styles.scrubberThumbBar} />
-                </View>
-              </Animated.View>
-            </Animated.View>
-          )}
         </View>
 
         {/* ================= TAB 2: PEOPLE ================= */}
@@ -3001,16 +2693,28 @@ function GalleryMain() {
               </View>
             </View>
 
-            <FlatList<GallerySectionItem>
-              data={selectedPersonSectionItems}
-              keyExtractor={idKeyExtractor}
+            <ZoomablePhotoGrid<GallerySectionItem>
+              sections={selectedPersonSectionItems}
+              tileSize={picturesTileSize}
+              gap={GRID_GAP}
+              gridPinchOpacity={gridPinchOpacity}
+              onStepZoom={stepGridZoom}
+              renderItem={renderPicturesItem}
+              formatScrubberDate={formatPicturesScrubberDate}
               contentContainerStyle={styles.personaPhotosContent}
-              initialNumToRender={15}
-              maxToRenderPerBatch={12}
-              windowSize={5}
-              removeClippedSubviews={Platform.OS === 'android'}
+              contentBottomPadding={40}
+              headerHeight={personHeaderHeight}
+              scrubberTopOffset={12}
+              scrubberBottomOffset={Math.max(bottomInset, 12) + 16}
+              onScrollBeginDrag={handlePicturesScrollStart}
+              onMomentumScrollBegin={handlePicturesScrollStart}
+              onScrollEndDrag={handlePicturesScrollEnd}
+              onMomentumScrollEnd={handlePicturesScrollEnd}
               ListHeaderComponent={
-                <View style={styles.albumHero}>
+                <View
+                  style={styles.albumHero}
+                  onLayout={e => setPersonHeaderHeight(e.nativeEvent.layout.height)}
+                >
                   <View style={styles.albumHeroAvatarContainer}>
                     {thumbs[selectedPerson.id] ? (
                       <Image source={{ uri: thumbs[selectedPerson.id] }} style={styles.albumHeroAvatar} />
@@ -3031,11 +2735,10 @@ function GalleryMain() {
                     </Text>
                   </TouchableOpacity>
                   <Text style={styles.albumHeroCount}>
-                    {selectedPerson.photos.length} {selectedPerson.photos.length === 1 ? 'photo' : 'photos'}
+                    {selectedPerson.photos.length}
                   </Text>
                 </View>
               }
-              renderItem={renderGalleryItem3}
             />
           </View>
         </View>
@@ -3059,15 +2762,22 @@ function GalleryMain() {
               <View style={{ width: 40 }} />
             </View>
 
-            <FlatList<GallerySectionItem>
-              data={selectedAlbumSectionItems}
-              keyExtractor={idKeyExtractor}
+            <ZoomablePhotoGrid<GallerySectionItem>
+              sections={selectedAlbumSectionItems}
+              tileSize={picturesTileSize}
+              gap={GRID_GAP}
+              gridPinchOpacity={gridPinchOpacity}
+              onStepZoom={stepGridZoom}
+              renderItem={renderPicturesItem}
+              formatScrubberDate={formatPicturesScrubberDate}
               contentContainerStyle={styles.personaPhotosContent}
-              initialNumToRender={15}
-              maxToRenderPerBatch={12}
-              windowSize={5}
-              removeClippedSubviews={Platform.OS === 'android'}
-              renderItem={renderGalleryItem3}
+              contentBottomPadding={40}
+              scrubberTopOffset={12}
+              scrubberBottomOffset={Math.max(bottomInset, 12) + 16}
+              onScrollBeginDrag={handlePicturesScrollStart}
+              onMomentumScrollBegin={handlePicturesScrollStart}
+              onScrollEndDrag={handlePicturesScrollEnd}
+              onMomentumScrollEnd={handlePicturesScrollEnd}
             />
           </View>
         </View>
@@ -3126,17 +2836,22 @@ function GalleryMain() {
         onRequestClose={closeNameScreen}
       >
         <View style={styles.nameScreenRoot}>
-          <View style={[styles.nameScreenTopBar, { paddingTop: topInset + 6 }]}>
-            <TouchableOpacity
-              style={styles.nameScreenBackButton}
-              hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
-              activeOpacity={0.7}
-              accessibilityRole="button"
-              accessibilityLabel="Back"
-              onPress={closeNameScreen}
-            >
-              <IconBack size={26} color={colors.textPrimary} />
-            </TouchableOpacity>
+          <View style={[styles.nameScreenTopBar, { paddingTop: topInset + 8 }]}>
+            <View style={styles.nameScreenTopLeft}>
+              <TouchableOpacity
+                style={styles.nameScreenBackButton}
+                hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
+                activeOpacity={0.7}
+                accessibilityRole="button"
+                accessibilityLabel="Back"
+                onPress={closeNameScreen}
+              >
+                <IconBack size={24} color={colors.textPrimary} />
+              </TouchableOpacity>
+              <Text style={styles.nameScreenHeaderTitle}>
+                {editingPerson?.name ? 'Edit name' : 'Add name'}
+              </Text>
+            </View>
             {editingPerson?.name && (
               <TouchableOpacity
                 style={styles.nameScreenRemoveTop}
@@ -3144,47 +2859,53 @@ function GalleryMain() {
                 accessibilityRole="button"
                 onPress={() => handleSaveRename('')}
               >
-                <Text style={styles.nameScreenRemoveTopText}>Remove name</Text>
+                <Text style={styles.nameScreenRemoveTopText}>Remove</Text>
               </TouchableOpacity>
             )}
           </View>
 
-          <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-            style={styles.nameScreenBody}
+          <View
+            style={[
+              styles.nameScreenBody,
+              {
+                paddingBottom:
+                  keyboardOffset > 0 ? keyboardOffset + 12 : Math.max(24, bottomInset + 16),
+              },
+            ]}
             pointerEvents="box-none"
           >
-            {/* The face, large — the whole point of the screen is to confirm who it is */}
-            <View style={styles.nameScreenHeroWrap}>
-              {nameHeroUri ? (
-                <Image
-                  source={{ uri: nameHeroUri }}
-                  style={styles.nameScreenHero}
-                  resizeMode="cover"
-                  fadeDuration={0}
-                />
-              ) : (
-                <View style={[styles.nameScreenHero, styles.avatarPlaceholder]}>
-                  <Text style={styles.nameScreenHeroInitial}>
-                    {editingPerson?.name
-                      ? editingPerson.name.charAt(0).toUpperCase()
-                      : '?'}
-                  </Text>
-                </View>
-              )}
-            </View>
+            <ScrollView
+              contentContainerStyle={styles.nameScreenScrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+            >
+              {/* Samsung One UI top-weighted layout: face avatar, input, and Cancel/Save stay comfortably above the keyboard */}
+              <View style={styles.nameScreenHeroWrap}>
+                {nameHeroUri ? (
+                  <Image
+                    source={{ uri: nameHeroUri }}
+                    style={styles.nameScreenHero}
+                    resizeMode="cover"
+                    fadeDuration={0}
+                  />
+                ) : (
+                  <View style={[styles.nameScreenHero, styles.avatarPlaceholder]}>
+                    <Text style={styles.nameScreenHeroInitial}>
+                      {editingPerson?.name
+                        ? editingPerson.name.charAt(0).toUpperCase()
+                        : '?'}
+                    </Text>
+                  </View>
+                )}
+              </View>
 
-            <View style={styles.nameScreenHeadingBlock}>
-              <Text style={styles.nameScreenTitle}>
-                {editingPerson?.name ? 'Edit name' : 'Name this person'}
-              </Text>
-            </View>
-
-            <View style={styles.nameScreenField}>
+              <View style={styles.nameScreenField}>
+                <IconPerson size={18} color={colors.textMuted} />
                 <TextInput
                   style={styles.nameScreenInput}
                   autoFocus={true}
-                  placeholder="Name"
+                  placeholder="Enter name"
                   placeholderTextColor={colors.textMuted}
                   value={nameDraft}
                   onChangeText={t => {
@@ -3216,62 +2937,37 @@ function GalleryMain() {
                 )}
               </View>
 
-              {renameSuggestions.length > 0 && (
-                <View style={styles.nameScreenSuggestions}>
-                  <Text style={styles.nameScreenSuggestionsLabel}>In your library</Text>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    keyboardShouldPersistTaps="always"
-                    contentContainerStyle={styles.nameScreenSuggestionsRow}
-                  >
-                    {renameSuggestions.map(name => {
-                      const active = nameDraft.trim().toLowerCase() === name.toLowerCase();
-                      return (
-                        <TouchableOpacity
-                          key={name}
-                          style={[styles.nameChip, active && styles.nameChipActive]}
-                          activeOpacity={0.7}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: active }}
-                          onPress={() => handlePickSuggestion(name)}
-                        >
-                          <Text
-                            style={[styles.nameChipText, active && styles.nameChipTextActive]}
-                            numberOfLines={1}
-                          >
-                            {name}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </ScrollView>
-                </View>
-              )}
-
               <View style={styles.nameScreenActions}>
                 <TouchableOpacity
-                  style={styles.nameScreenDiscardButton}
+                  style={styles.nameScreenActionBtn}
                   activeOpacity={0.7}
                   accessibilityRole="button"
                   onPress={closeNameScreen}
                 >
-                  <Text style={styles.nameScreenDiscardText}>Discard</Text>
+                  <Text style={styles.nameScreenDiscardText}>Cancel</Text>
                 </TouchableOpacity>
 
+                <View style={styles.nameScreenActionDivider} />
+
                 <TouchableOpacity
-                  style={[
-                    styles.nameScreenSaveButton,
-                    nameDraft.trim() === (editingPerson?.name ?? '') && styles.nameScreenSaveButtonIdle,
-                  ]}
+                  style={styles.nameScreenActionBtn}
                   activeOpacity={0.7}
                   accessibilityRole="button"
                   onPress={() => handleSaveRename(nameDraftRef.current)}
                 >
-                  <Text style={styles.nameScreenSaveText}>Save</Text>
+                  <Text
+                    style={[
+                      styles.nameScreenSaveText,
+                      nameDraft.trim() === (editingPerson?.name ?? '') &&
+                        styles.nameScreenSaveTextIdle,
+                    ]}
+                  >
+                    Save
+                  </Text>
                 </TouchableOpacity>
               </View>
-          </KeyboardAvoidingView>
+            </ScrollView>
+          </View>
         </View>
       </Modal>
 
@@ -4300,18 +3996,28 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingBottom: 4,
+    paddingBottom: 8,
+  },
+  nameScreenTopLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  nameScreenHeaderTitle: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.xl,
+    fontWeight: '700',
+    letterSpacing: -0.3,
   },
   nameScreenBackButton: {
     width: 38,
     height: 38,
     borderRadius: 19,
-    backgroundColor: colors.overlaySubtle,
     justifyContent: 'center',
     alignItems: 'center',
   },
   nameScreenRemoveTop: {
-    paddingVertical: 9,
+    paddingVertical: 8,
     paddingHorizontal: 14,
     borderRadius: 999,
     backgroundColor: colors.overlaySubtle,
@@ -4324,60 +4030,49 @@ const styles = StyleSheet.create({
   nameScreenBody: {
     flex: 1,
     paddingHorizontal: 24,
-    paddingBottom: 24,
-    justifyContent: 'space-between',
+  },
+  nameScreenScrollContent: {
+    paddingTop: 24,
+    paddingBottom: 20,
   },
   nameScreenHeroWrap: {
-    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 12,
+    marginBottom: 24,
   },
   nameScreenHero: {
-    width: 148,
-    height: 148,
-    borderRadius: 74,
+    width: 104,
+    height: 104,
+    borderRadius: 52,
     backgroundColor: colors.surface,
-    borderWidth: 2,
-    borderColor: colors.border,
+    borderWidth: 1.5,
+    borderColor: colors.borderStrong,
     shadowColor: colors.bg,
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.45,
-    shadowRadius: 16,
-    elevation: 10,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.4,
+    shadowRadius: 12,
+    elevation: 8,
   },
   nameScreenHeroInitial: {
     color: colors.accent,
     fontSize: typography.fontSize.display,
     fontWeight: '700',
   },
-  nameScreenHeadingBlock: {
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  nameScreenTitle: {
-    color: colors.textPrimary,
-    fontSize: typography.fontSize.xl,
-    fontWeight: '700',
-    letterSpacing: -0.4,
-    textAlign: 'center',
-  },
   nameScreenField: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 10,
     backgroundColor: colors.surface,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingLeft: 18,
-    paddingRight: 10,
-    marginBottom: 18,
+    borderRadius: 22,
+    paddingLeft: 16,
+    paddingRight: 12,
+    marginBottom: 22,
   },
   nameScreenInput: {
     flex: 1,
     color: colors.textPrimary,
     fontSize: typography.fontSize.lg,
-    paddingVertical: 15,
+    paddingVertical: 14,
     // Keeps the clear button from crowding the caret on both platforms.
     paddingRight: 4,
     ...(Platform.OS === 'web' ? ({ outlineStyle: 'none' } as any) : {}),
@@ -4390,77 +4085,39 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  nameScreenSuggestions: {
-    marginBottom: 18,
-  },
-  nameScreenSuggestionsLabel: {
-    color: colors.textMuted,
-    fontSize: typography.fontSize.sm,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
-    marginBottom: 10,
-    textAlign: 'center',
-  },
-  nameScreenSuggestionsRow: {
-    gap: 8,
-    paddingRight: 4,
-    justifyContent: 'center',
-  },
-  nameChip: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 999,
-    backgroundColor: colors.overlaySubtle,
-    borderWidth: 1,
-    borderColor: colors.border,
-    maxWidth: 160,
-  },
-  nameChipActive: {
-    backgroundColor: colors.accent,
-    borderColor: colors.accent,
-  },
-  nameChipText: {
-    color: colors.textPrimary,
-    fontSize: typography.fontSize.md,
-    fontWeight: '600',
-  },
-  nameChipTextActive: {
-    color: colors.onLight,
-  },
   nameScreenActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-  },
-  nameScreenDiscardButton: {
-    paddingHorizontal: 22,
-    paddingVertical: 15,
-    borderRadius: 999,
+    alignSelf: 'center',
     backgroundColor: colors.overlaySubtle,
+    borderRadius: 999,
     borderWidth: 1,
     borderColor: colors.border,
+    overflow: 'hidden',
+  },
+  nameScreenActionBtn: {
+    paddingHorizontal: 28,
+    paddingVertical: 12,
     alignItems: 'center',
+    justifyContent: 'center',
+  },
+  nameScreenActionDivider: {
+    width: 1,
+    height: 20,
+    backgroundColor: colors.borderStrong,
   },
   nameScreenDiscardText: {
     color: colors.textSecondary,
     fontSize: typography.fontSize.base,
     fontWeight: '600',
   },
-  nameScreenSaveButton: {
-    flex: 1,
-    backgroundColor: colors.accent,
-    paddingVertical: 15,
-    borderRadius: 999,
-    alignItems: 'center',
-  },
-  nameScreenSaveButtonIdle: {
-    backgroundColor: colors.accentBorder,
-  },
   nameScreenSaveText: {
-    color: colors.onAccent,
+    color: colors.accent,
     fontSize: typography.fontSize.base,
     fontWeight: '700',
+  },
+  nameScreenSaveTextIdle: {
+    color: colors.textMuted,
   },
   fullscreenContainer: {
     flex: 1,
