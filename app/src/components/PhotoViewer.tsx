@@ -4,6 +4,7 @@ import {
   BackHandler,
   Dimensions,
   Easing,
+  FlatList,
   Image,
   Linking,
   PanResponder,
@@ -18,11 +19,34 @@ import {
 import { GalleryNative } from '../native/gallery';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors, radii, spacing, typography, webGlass } from '../theme/tokens';
-import { IconHeart, IconShare, IconDelete, IconBack } from './Icons';
+import {
+  IconHeart,
+  IconShare,
+  IconDelete,
+  IconBack,
+  IconPlay,
+  IconPause,
+  IconVolumeOn,
+  IconVolumeMuted,
+} from './Icons';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+const STRIP_STEP = 34;
 
-const NativeGalleryVideoView: React.ComponentType<{ sourceUri?: string; style?: any }> | null =
+function formatVideoTime(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+const NativeGalleryVideoView: React.ComponentType<{
+  sourceUri?: string;
+  muted?: boolean;
+  paused?: boolean;
+  onVideoProgress?: (e: { nativeEvent: { currentMs: number; durationMs: number; isPlaying: boolean } }) => void;
+  style?: any;
+}> | null =
   Platform.OS === 'android'
     ? // eslint-disable-next-line @typescript-eslint/no-var-requires
       require('react-native').requireNativeComponent('GalleryVideoView')
@@ -260,15 +284,26 @@ function PhotoViewer({
   const [meta, setMeta] = useState<Metadata | null>(null);
   const [metaLoading, setMetaLoading] = useState(false);
   const [showingMetadata, setShowingMetadata] = useState(false);
+  const [chromeUserHidden, setChromeUserHidden] = useState(false);
+  const chromeUserHiddenRef = useRef(false);
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [videoMuted, setVideoMuted] = useState(true);
+  const [videoPaused, setVideoPaused] = useState(false);
+  const [videoProgress, setVideoProgress] = useState({ currentMs: 0, durationMs: 0 });
+  const webVideoRef = useRef<any>(null);
 
   // Chrome must clear the status bar / gesture bar on edge-to-edge screens.
   const insets = useSafeAreaInsets();
-  const { width: winWidth } = useWindowDimensions();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
   const pageWidth = winWidth > 0 ? winWidth : SCREEN_WIDTH;
+  const pageHeight = winHeight > 0 ? winHeight : SCREEN_HEIGHT;
   const pageStep = pageWidth + spacing.md;
 
-  // Animated values.
-  const carouselX = useRef(new Animated.Value(0)).current;
+  // Animated values. carouselX holds absolute offset `-currentIndex * pageStep`
+  // so swiping never resets to 0 or unmounts the incoming slide (zero flash).
+  const carouselX = useRef(
+    new Animated.Value(-Math.max(0, Math.min(index, photos.length - 1)) * pageStep)
+  ).current;
   const dismissY = useRef(new Animated.Value(0)).current;
   const photoScale = useRef(new Animated.Value(1)).current;
   const photoTX = useRef(new Animated.Value(0)).current;
@@ -326,6 +361,8 @@ function PhotoViewer({
   const isPagingRef = useRef(false);
   const isClosingRef = useRef(false);
   const wheelCooldownRef = useRef(0);
+  const stripRef = useRef<FlatList<ViewerPhoto> | null>(null);
+  const isScrubbingStripRef = useRef(false);
 
   // Latest render values, readable from the (created-once) responders.
   const latest = useRef({
@@ -356,9 +393,9 @@ function PhotoViewer({
   };
 
   useLayoutEffect(() => {
-    carouselX.setValue(0);
+    carouselX.setValue(-currentIndex * pageStep);
     isPagingRef.current = false;
-  }, [currentIndex, carouselX]);
+  }, [pageStep, carouselX]);
 
   const currentPhoto: ViewerPhoto | undefined = photos[currentIndex];
 
@@ -483,13 +520,13 @@ function PhotoViewer({
 
       if (!animated) {
         isPagingRef.current = false;
-        carouselX.setValue(0);
+        carouselX.setValue(-i * step);
         setCurrentIndex(i);
         latest.current.onIndexChange?.(i);
         return;
       }
 
-      const targetX = i > cur ? -step : step;
+      const targetX = -i * step;
       isPagingRef.current = true;
       Animated.timing(carouselX, {
         toValue: targetX,
@@ -497,11 +534,10 @@ function PhotoViewer({
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start(({ finished }) => {
+        isPagingRef.current = false;
         if (finished) {
           setCurrentIndex(i);
           latest.current.onIndexChange?.(i);
-        } else {
-          isPagingRef.current = false;
         }
       });
     },
@@ -610,6 +646,8 @@ function PhotoViewer({
   const closeMetadata = useCallback(() => {
     panelY.stopAnimation();
     chromeOpacity.stopAnimation();
+    chromeUserHiddenRef.current = false;
+    setChromeUserHidden(false);
     Animated.parallel([
       Animated.timing(panelY, {
         toValue: SCREEN_HEIGHT,
@@ -626,6 +664,20 @@ function PhotoViewer({
       if (finished) setShowingMetadata(false);
     });
   }, [panelY, chromeOpacity]);
+
+  const toggleChrome = useCallback(() => {
+    if (latest.current.showingMetadata || isClosingRef.current) return;
+    const next = !chromeUserHiddenRef.current;
+    chromeUserHiddenRef.current = next;
+    setChromeUserHidden(next);
+    chromeOpacity.stopAnimation();
+    Animated.timing(chromeOpacity, {
+      toValue: next ? 0 : 1,
+      duration: 180,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [chromeOpacity]);
 
   // ---- Photo gestures: swipe navigation, pinch, double tap, vertical ------
   const gesture = useRef({
@@ -690,10 +742,10 @@ function PhotoViewer({
 
           if (gesture.mode === 'nav') {
             if (isPagingRef.current || isClosingRef.current) return;
-            const { photos: list, currentIndex: i } = latest.current;
+            const { photos: list, currentIndex: i, pageStep: step } = latest.current;
             const atEdge =
               (gs.dx > 0 && i === 0) || (gs.dx < 0 && i === list.length - 1);
-            carouselX.setValue(atEdge ? gs.dx * 0.28 : gs.dx);
+            carouselX.setValue(-i * step + (atEdge ? gs.dx * 0.28 : gs.dx));
           } else if (gesture.mode === 'pan') {
             txRef.current = panStartTX.current + gs.dx;
             tyRef.current = panStartTY.current + gs.dy;
@@ -717,20 +769,30 @@ function PhotoViewer({
           }
 
           if (mode === 'undecided') {
-            // Tap: second tap within the window zooms.
+            // Single tap toggles viewer overlays (toolbar, filmstrip, video controls);
+            // second tap within 240ms zooms.
             const now = Date.now();
-            if (now - gesture.lastTap < 280) {
+            if (now - gesture.lastTap < 240) {
+              if (singleTapTimerRef.current) {
+                clearTimeout(singleTapTimerRef.current);
+                singleTapTimerRef.current = null;
+              }
               gesture.lastTap = 0;
               handleDoubleTap(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
             } else {
               gesture.lastTap = now;
+              if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+              singleTapTimerRef.current = setTimeout(() => {
+                singleTapTimerRef.current = null;
+                toggleChrome();
+              }, 240);
             }
             return;
           }
 
           if (mode === 'nav') {
             if (isPagingRef.current) return;
-            const { photos: list, currentIndex: i, pageWidth: pw } = latest.current;
+            const { photos: list, currentIndex: i, pageWidth: pw, pageStep: step } = latest.current;
             const passed =
               Math.abs(gs.dx) > Math.min(pw * 0.22, 90) || Math.abs(gs.vx) > 0.55;
             let target = -1;
@@ -740,7 +802,7 @@ function PhotoViewer({
               goTo(target, true);
             } else {
               Animated.timing(carouselX, {
-                toValue: 0,
+                toValue: -i * step,
                 duration: 200,
                 easing: Easing.out(Easing.cubic),
                 useNativeDriver: true,
@@ -771,8 +833,9 @@ function PhotoViewer({
         },
         onPanResponderTerminate: () => {
           if (gesture.mode === 'nav') {
+            const { currentIndex: i, pageStep: step } = latest.current;
             Animated.timing(carouselX, {
-              toValue: 0,
+              toValue: -i * step,
               duration: 200,
               easing: Easing.out(Easing.cubic),
               useNativeDriver: true,
@@ -797,6 +860,7 @@ function PhotoViewer({
       handleDoubleTap,
       openMetadata,
       closeMetadata,
+      toggleChrome,
     ]
   );
 
@@ -977,7 +1041,73 @@ function PhotoViewer({
     if (nextUri) Image.prefetch(nextUri).catch(() => {});
   }, [prevPhoto?.uri, prevPhoto?.thumbUri, prevPhoto?.mediaType, nextPhoto?.uri, nextPhoto?.thumbUri, nextPhoto?.mediaType]);
 
-  const chromeHidden = showingMetadata;
+  useEffect(() => {
+    if (isScrubbingStripRef.current) return;
+    stripRef.current?.scrollToOffset({
+      offset: currentIndex * STRIP_STEP,
+      animated: true,
+    });
+  }, [currentIndex]);
+
+  useEffect(() => {
+    const p = photos[currentIndex];
+    setVideoPaused(false);
+    setVideoProgress({ currentMs: 0, durationMs: p?.durationMs ?? 0 });
+  }, [currentIndex, photos]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !webVideoRef.current) return;
+    const el = webVideoRef.current;
+    el.muted = videoMuted;
+    if (videoPaused || showingMetadata) {
+      el.pause?.();
+    } else {
+      el.play?.().catch?.(() => {});
+    }
+  }, [videoMuted, videoPaused, showingMetadata, currentIndex]);
+
+  const getStripItemLayout = useCallback(
+    (_: ArrayLike<ViewerPhoto> | null | undefined, idx: number) => ({
+      length: STRIP_STEP,
+      offset: STRIP_STEP * idx,
+      index: idx,
+    }),
+    []
+  );
+
+  const renderStripItem = useCallback(
+    ({ item, index: idx }: { item: ViewerPhoto; index: number }) => {
+      const active = idx === currentIndex;
+      const thumb = item.thumbUri || item.uri;
+      return (
+        <TouchableOpacity
+          activeOpacity={0.8}
+          onPress={() => {
+            isScrubbingStripRef.current = false;
+            goTo(idx, Math.abs(idx - currentIndex) === 1);
+          }}
+          style={[styles.stripSlot, active && styles.stripSlotActive]}
+          accessibilityLabel={`View item ${idx + 1}`}
+          accessibilityRole="button"
+        >
+          <Image
+            source={{ uri: thumb }}
+            style={[styles.stripThumb, active && styles.stripThumbActive]}
+            resizeMode="cover"
+            fadeDuration={0}
+          />
+          {item.mediaType === 'video' ? (
+            <View style={styles.stripVideoBadge} pointerEvents="none">
+              <View style={styles.stripVideoTri} />
+            </View>
+          ) : null}
+        </TouchableOpacity>
+      );
+    },
+    [currentIndex, goTo]
+  );
+
+  const chromeHidden = showingMetadata || chromeUserHidden;
 
   if (!currentPhoto) return null;
 
@@ -1030,124 +1160,146 @@ function PhotoViewer({
         <Animated.View
           style={{
             width: pageWidth,
-            height: '100%',
+            height: pageHeight,
             transform: [{ translateX: carouselX }],
           }}
         >
-          {prevPhoto && (
-            <Animated.Image
-              key={`prev-${prevPhoto.id}`}
-              source={{
-                uri:
-                  prevPhoto.mediaType === 'video'
-                    ? prevPhoto.thumbUri || prevPhoto.uri
-                    : prevPhoto.uri,
-              }}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: -pageStep,
-                width: pageWidth,
-                height: '100%',
-                opacity: sideOpacity,
-              }}
-              resizeMode="contain"
-              fadeDuration={0}
-            />
-          )}
-          <Animated.View
-            style={{
-              width: pageWidth,
-              height: '100%',
-              transform: [{ translateY: dismissY }, { scale: dismissScale }],
-            }}
-          >
-            {currentPhoto.mediaType === 'video' && Platform.OS === 'web' ? (
-              <View style={styles.videoContainer}>
-                {React.createElement('video', {
-                  key: `vid-${currentPhoto.id}`,
-                  src: currentPhoto.uri,
-                  poster: currentPhoto.thumbUri,
-                  controls: true,
-                  playsInline: true,
-                  style: {
-                    width: '100%',
-                    height: '100%',
-                    maxHeight: '100%',
-                    objectFit: 'contain',
-                  },
-                })}
-              </View>
-            ) : currentPhoto.mediaType === 'video' && NativeGalleryVideoView ? (
-              <View style={styles.videoContainer}>
-                <NativeGalleryVideoView
-                  key={`native-vid-${currentPhoto.id}`}
-                  sourceUri={currentPhoto.uri}
-                  style={{ width: pageWidth, height: '100%' }}
-                />
-              </View>
-            ) : currentPhoto.mediaType === 'video' ? (
-              <View style={styles.videoContainer}>
-                <Image
-                  key={`curr-vid-${currentPhoto.id}`}
-                  source={{ uri: currentPhoto.thumbUri || currentPhoto.uri }}
-                  style={{ width: pageWidth, height: '100%' }}
-                  resizeMode="contain"
-                  fadeDuration={0}
-                />
-                <TouchableOpacity
-                  style={styles.videoPlayOverlayBtn}
-                  activeOpacity={0.8}
-                  onPress={() => {
-                    Linking.openURL(currentPhoto.uri).catch(() => {});
+          {[currentIndex - 1, currentIndex, currentIndex + 1].map(slideIdx => {
+            if (slideIdx < 0 || slideIdx >= photos.length) return null;
+            const slidePhoto = photos[slideIdx];
+            const isCurrent = slideIdx === currentIndex;
+            const slideUri =
+              slidePhoto.mediaType === 'video'
+                ? slidePhoto.thumbUri || slidePhoto.uri
+                : slidePhoto.uri;
+
+            if (!isCurrent) {
+              return (
+                <Animated.View
+                  key={slidePhoto.id}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: slideIdx * pageStep,
+                    width: pageWidth,
+                    height: pageHeight,
+                    overflow: 'hidden',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    opacity: sideOpacity,
                   }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Play video"
                 >
-                  <View style={styles.videoPlayOverlayTri} />
-                </TouchableOpacity>
-              </View>
-            ) : (
-              <Animated.Image
-                key={`curr-${currentPhoto.id}`}
-                source={{ uri: currentPhoto.uri }}
+                  <Image
+                    source={{ uri: slideUri }}
+                    style={{ width: pageWidth, height: pageHeight }}
+                    resizeMode="contain"
+                    fadeDuration={0}
+                  />
+                </Animated.View>
+              );
+            }
+
+            return (
+              <Animated.View
+                key={slidePhoto.id}
                 style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: slideIdx * pageStep,
                   width: pageWidth,
-                  height: '100%',
-                  transform: [
-                    { translateX: photoTX },
-                    { translateY: photoTY },
-                    { scale: photoScale },
-                  ],
+                  height: pageHeight,
+                  overflow: 'hidden',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  transform: [{ translateY: dismissY }, { scale: dismissScale }],
                 }}
-                resizeMode="contain"
-                fadeDuration={0}
-                accessibilityLabel="Photo"
-                accessible
-              />
-            )}
-          </Animated.View>
-          {nextPhoto && (
-            <Animated.Image
-              key={`next-${nextPhoto.id}`}
-              source={{
-                uri:
-                  nextPhoto.mediaType === 'video'
-                    ? nextPhoto.thumbUri || nextPhoto.uri
-                    : nextPhoto.uri,
-              }}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: pageStep,
-                width: pageWidth,
-                height: '100%',
-                opacity: sideOpacity,
-              }}
-              resizeMode="contain"
-              fadeDuration={0}
-            />
-          )}
+              >
+                {slidePhoto.mediaType === 'video' && Platform.OS === 'web' ? (
+                  <View style={styles.videoContainer}>
+                    {React.createElement('video', {
+                      key: `vid-${slidePhoto.id}`,
+                      ref: webVideoRef,
+                      src: slidePhoto.uri,
+                      poster: slidePhoto.thumbUri,
+                      autoPlay: true,
+                      loop: true,
+                      muted: videoMuted,
+                      playsInline: true,
+                      onTimeUpdate: (e: any) => {
+                        const el = e?.currentTarget;
+                        if (!el) return;
+                        setVideoProgress({
+                          currentMs: Math.round((el.currentTime || 0) * 1000),
+                          durationMs: Math.round((el.duration || 0) * 1000),
+                        });
+                      },
+                      style: {
+                        width: '100%',
+                        height: '100%',
+                        maxHeight: '100%',
+                        objectFit: 'contain',
+                      },
+                    })}
+                  </View>
+                ) : slidePhoto.mediaType === 'video' && NativeGalleryVideoView ? (
+                  <View style={styles.videoContainer}>
+                    <NativeGalleryVideoView
+                      key={`native-vid-${slidePhoto.id}`}
+                      sourceUri={slidePhoto.uri}
+                      muted={videoMuted}
+                      paused={videoPaused || showingMetadata}
+                      onVideoProgress={e => {
+                        const { currentMs, durationMs } = e.nativeEvent;
+                        setVideoProgress(prev =>
+                          prev.currentMs === currentMs && prev.durationMs === durationMs
+                            ? prev
+                            : { currentMs, durationMs }
+                        );
+                      }}
+                      style={{ width: pageWidth, height: pageHeight }}
+                    />
+                  </View>
+                ) : slidePhoto.mediaType === 'video' ? (
+                  <View style={styles.videoContainer}>
+                    <Image
+                      source={{ uri: slideUri }}
+                      style={{ width: pageWidth, height: pageHeight }}
+                      resizeMode="contain"
+                      fadeDuration={0}
+                    />
+                    <TouchableOpacity
+                      style={styles.videoPlayOverlayBtn}
+                      activeOpacity={0.8}
+                      onPress={() => {
+                        Linking.openURL(slidePhoto.uri).catch(() => {});
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Play video"
+                    >
+                      <View style={styles.videoPlayOverlayTri} />
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <Animated.Image
+                    source={{ uri: slideUri }}
+                    style={{
+                      width: pageWidth,
+                      height: pageHeight,
+                      transform: [
+                        { translateX: photoTX },
+                        { translateY: photoTY },
+                        { scale: photoScale },
+                      ],
+                    }}
+                    resizeMode="contain"
+                    fadeDuration={0}
+                    accessibilityLabel="Photo"
+                    accessible
+                  />
+                )}
+              </Animated.View>
+            );
+          })}
         </Animated.View>
       </View>
 
@@ -1170,6 +1322,133 @@ function PhotoViewer({
           <IconBack size={22} color={colors.textPrimary} strokeWidth={2.2} />
         </TouchableOpacity>
       </Animated.View>
+
+      {/* Floating video controls (pause/play, duration, mute) */}
+      {currentPhoto.mediaType === 'video' && (
+        <Animated.View
+          style={[
+            styles.videoControlsWrapper,
+            {
+              bottom:
+                Math.max(Platform.OS === 'ios' ? 28 : 20, insets.bottom + 12) +
+                (photos.length > 1 ? 118 : 62),
+              opacity: combinedChromeOpacity,
+            },
+          ]}
+          pointerEvents={chromeHidden ? 'none' : 'box-none'}
+        >
+          <View style={[styles.videoControlsBar, webGlass]}>
+            <TouchableOpacity
+              style={styles.videoCtrlBtn}
+              activeOpacity={0.7}
+              onPress={() => setVideoPaused(p => !p)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel={videoPaused ? 'Play video' : 'Pause video'}
+              accessibilityRole="button"
+            >
+              {videoPaused ? (
+                <IconPlay size={18} color={colors.textPrimary} />
+              ) : (
+                <IconPause size={18} color={colors.textPrimary} />
+              )}
+            </TouchableOpacity>
+
+            <Text style={styles.videoTimeText}>
+              {formatVideoTime(videoProgress.currentMs)} /{' '}
+              {formatVideoTime(videoProgress.durationMs || currentPhoto.durationMs || 0)}
+            </Text>
+
+            <TouchableOpacity
+              style={styles.videoCtrlBtn}
+              activeOpacity={0.7}
+              onPress={() => setVideoMuted(m => !m)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel={videoMuted ? 'Unmute video' : 'Mute video'}
+              accessibilityRole="button"
+            >
+              {videoMuted ? (
+                <IconVolumeMuted size={18} color={colors.textMuted} />
+              ) : (
+                <IconVolumeOn size={18} color={colors.textPrimary} />
+              )}
+            </TouchableOpacity>
+          </View>
+        </Animated.View>
+      )}
+
+      {/* Bottom thumbnail filmstrip (next & previous preview, tap or drag) */}
+      {photos.length > 1 && (
+        <Animated.View
+          style={[
+            styles.stripWrapper,
+            {
+              bottom: Math.max(Platform.OS === 'ios' ? 28 : 20, insets.bottom + 12) + 62,
+              opacity: combinedChromeOpacity,
+            },
+          ]}
+          pointerEvents={chromeHidden ? 'none' : 'box-none'}
+        >
+          <FlatList
+            ref={stripRef}
+            data={photos}
+            horizontal
+            keyExtractor={item => String(item.id)}
+            renderItem={renderStripItem}
+            getItemLayout={getStripItemLayout}
+            initialScrollIndex={Math.max(0, Math.min(currentIndex, photos.length - 1))}
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{
+              paddingHorizontal: Math.max(0, (pageWidth - STRIP_STEP) / 2),
+              alignItems: 'center',
+            }}
+            initialNumToRender={16}
+            maxToRenderPerBatch={16}
+            windowSize={5}
+            scrollEventThrottle={16}
+            onScrollBeginDrag={() => {
+              isScrubbingStripRef.current = true;
+            }}
+            onScroll={e => {
+              if (!isScrubbingStripRef.current) return;
+              const x = e.nativeEvent.contentOffset.x;
+              const target = Math.max(
+                0,
+                Math.min(photos.length - 1, Math.round(x / STRIP_STEP)),
+              );
+              if (target !== latest.current.currentIndex) {
+                goTo(target, false);
+              }
+            }}
+            onScrollEndDrag={e => {
+              const x = e.nativeEvent.contentOffset.x;
+              const target = Math.max(
+                0,
+                Math.min(photos.length - 1, Math.round(x / STRIP_STEP)),
+              );
+              isScrubbingStripRef.current = false;
+              goTo(target, false);
+              stripRef.current?.scrollToOffset({
+                offset: target * STRIP_STEP,
+                animated: true,
+              });
+            }}
+            onMomentumScrollEnd={e => {
+              if (!isScrubbingStripRef.current) return;
+              const x = e.nativeEvent.contentOffset.x;
+              const target = Math.max(
+                0,
+                Math.min(photos.length - 1, Math.round(x / STRIP_STEP)),
+              );
+              isScrubbingStripRef.current = false;
+              goTo(target, false);
+              stripRef.current?.scrollToOffset({
+                offset: target * STRIP_STEP,
+                animated: true,
+              });
+            }}
+          />
+        </Animated.View>
+      )}
 
       {/* Bottom toolbar: identical shape, size, and position as the main navbar */}
       <Animated.View
@@ -1434,6 +1713,84 @@ const styles = StyleSheet.create({
     right: 20,
     alignItems: 'center',
     zIndex: 30,
+  },
+  stripWrapper: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    height: 48,
+    zIndex: 29,
+  },
+  videoControlsWrapper: {
+    position: 'absolute',
+    left: 20,
+    right: 20,
+    alignItems: 'center',
+    zIndex: 31,
+  },
+  videoControlsBar: {
+    height: 44,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surfaceGlass,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: spacing.md,
+    gap: spacing.md,
+  },
+  videoCtrlBtn: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  videoTimeText: {
+    color: colors.textPrimary,
+    fontSize: typography.fontSize.sm,
+    fontWeight: typography.fontWeight.medium,
+  },
+  stripSlot: {
+    width: STRIP_STEP,
+    height: 46,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stripSlotActive: {
+    transform: [{ scale: 1.08 }],
+  },
+  stripThumb: {
+    width: 28,
+    height: 40,
+    borderRadius: 4,
+    opacity: 0.72,
+    backgroundColor: colors.surface,
+  },
+  stripThumbActive: {
+    width: 32,
+    height: 44,
+    borderRadius: 5,
+    opacity: 1,
+    borderWidth: 1.5,
+    borderColor: colors.accent,
+  },
+  stripVideoBadge: {
+    position: 'absolute',
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: colors.overlayScrim,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stripVideoTri: {
+    width: 0,
+    height: 0,
+    marginLeft: 2,
+    borderTopWidth: 3.5,
+    borderBottomWidth: 3.5,
+    borderLeftWidth: 6,
+    borderTopColor: colors.transparent,
+    borderBottomColor: colors.transparent,
+    borderLeftColor: colors.textPrimary,
   },
   toolbar: {
     width: '100%',

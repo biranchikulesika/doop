@@ -33,7 +33,7 @@ import {
 } from 'react-native-safe-area-context';
 
 import { GalleryNative, type GalleryImage, type DecodedImage } from './src/native/gallery';
-import { releaseSessions } from './src/ml/ort';
+import { facesIn, releaseSessions } from './src/ml/ort';
 import { type ViewerFacePerson } from './src/components/PhotoViewer';
 const PhotoViewer = React.lazy(() => import('./src/components/PhotoViewer'));
 const idKeyExtractor = (item: { id: string }) => item.id;
@@ -51,6 +51,7 @@ import {
   people,
   resolvePersonMatch,
   staleImageIds,
+  THRESHOLD,
   type MergeVerdict,
   type Person,
   type Persisted,
@@ -611,6 +612,7 @@ function GalleryMain() {
   const [activeMainTab, setActiveMainTab] = useState<MainTab>('pictures');
   const searchOriginTabRef = useRef<MainTab>('pictures');
   const [state, setState] = useState<Persisted>({ images: [], labels: {} });
+  const [dbPeople, setDbPeople] = useState<Person[] | null>(null);
   const [galleryPhotos, setGalleryPhotos] = useState<GalleryImage[]>([]);
 
   // Full-screen photo viewer (SCREEN 3): the list being browsed + position.
@@ -1012,6 +1014,80 @@ function GalleryMain() {
         resumeNeededRef.current = false;
         stopIndexingRef.current = false;
 
+        if (Platform.OS === 'android') {
+          let newFacesSinceCluster = 0;
+          let processed = 0;
+          let pendingBatch = await GalleryNative.getPendingFaceJobsDb(50);
+
+          while (pendingBatch.length > 0 && !stopIndexingRef.current) {
+            for (let i = 0; i < pendingBatch.length; i++) {
+              while (isScrollingRef.current && !stopIndexingRef.current) {
+                await new Promise(r => setTimeout(r, 120));
+              }
+              if (stopIndexingRef.current) break;
+
+              const g = pendingBatch[i];
+              processed++;
+              setStatus({ kind: 'scanning', done: processed, total: processed + pendingBatch.length - i - 1 });
+
+              try {
+                const { rgba, width, height } = await GalleryNative.decodeImage(g.id);
+                const faces = await facesIn(rgba, width, height);
+                await GalleryNative.saveFaceObservationsDb(
+                  g.id,
+                  faces.map(f => ({
+                    bbox: f.bbox.map(v => Math.round(v)) as [number, number, number, number],
+                    score: f.score,
+                    kps: f.kps,
+                  })),
+                  faces.map(f => f.embedding),
+                );
+                newFacesSinceCluster += faces.length;
+
+                if (newFacesSinceCluster >= 32) {
+                  newFacesSinceCluster = 0;
+                  await GalleryNative.clusterFromDb(THRESHOLD);
+                  const freshPeople = await GalleryNative.getPeopleFromDb();
+                  if (!isScrollingRef.current) setDbPeople(freshPeople);
+                }
+
+                let pauseMs = processed % 20 === 0 ? 1500 : 250;
+                if (processed % 20 === 0) {
+                  try {
+                    const health = await GalleryNative.getDeviceHealth();
+                    if (!health.isCharging && health.batteryPct < 15) {
+                      stopIndexingRef.current = true;
+                      break;
+                    }
+                    if (health.thermalStatus >= 2) {
+                      pauseMs = 3500;
+                    }
+                  } catch {
+                    // Ignore health check errors.
+                  }
+                }
+                await new Promise(r => setTimeout(r, pauseMs));
+              } catch (err: any) {
+                await GalleryNative.failFaceJobDb(g.id, err?.message ?? 'index_failed').catch(() => {});
+                await new Promise(r => setTimeout(r, 200));
+              }
+            }
+            if (stopIndexingRef.current) break;
+            pendingBatch = await GalleryNative.getPendingFaceJobsDb(50);
+          }
+
+          if (newFacesSinceCluster > 0) {
+            await GalleryNative.clusterFromDb(THRESHOLD);
+            const freshPeople = await GalleryNative.getPeopleFromDb();
+            setDbPeople(freshPeople);
+          }
+          if (pendingBatch.length === 0) {
+            releaseSessions().catch(() => {});
+          }
+          setStatus({ kind: 'idle' });
+          continue;
+        }
+
         const loaded = await loadState();
         setState(prev => (prev.images === loaded.images ? prev : loaded));
 
@@ -1145,15 +1221,25 @@ function GalleryMain() {
 
     (async () => {
       try {
-        const initial = await loadState();
-        if (initial && initial.images.length > 0) {
-          setState(initial);
-          if (!initial.clusters || initial.clusters.length === 0) {
-            setTimeout(() => {
-              ensureClusters(initial)
-                .then(warmed => setState(warmed))
-                .catch(e => console.warn('Deferred ensureClusters error', e));
-            }, 600);
+        if (Platform.OS === 'android') {
+          const mig = await GalleryNative.syncMediaAndMigrate();
+          let ppl = await GalleryNative.getPeopleFromDb();
+          if (ppl.length === 0 && mig.facesImported > 0) {
+            await GalleryNative.clusterFromDb(THRESHOLD);
+            ppl = await GalleryNative.getPeopleFromDb();
+          }
+          if (!cancelled) setDbPeople(ppl);
+        } else {
+          const initial = await loadState();
+          if (initial && initial.images.length > 0) {
+            setState(initial);
+            if (!initial.clusters || initial.clusters.length === 0) {
+              setTimeout(() => {
+                ensureClusters(initial)
+                  .then(warmed => setState(warmed))
+                  .catch(e => console.warn('Deferred ensureClusters error', e));
+              }, 600);
+            }
           }
         }
       } catch (e) {
@@ -1257,14 +1343,18 @@ function GalleryMain() {
     }
   }, [previewPhotos.length, startGentleIndexing]);
 
+  const allPeople = useMemo(
+    () => (Platform.OS === 'android' ? (dbPeople ?? []) : state ? people(state) : []),
+    [dbPeople, state],
+  );
+
   // Load avatar thumbnails gently without clogging the JS bridge or freezing UI
   useEffect(() => {
-    if (!state) return;
-    const groups = people(state);
+    if (allPeople.length === 0) return;
     let cancelled = false;
 
     // Load thumbnails for people who do not yet have one cached
-    const missing = groups.filter(p => !thumbsRef.current[p.id]);
+    const missing = allPeople.filter(p => !thumbsRef.current[p.id]);
     if (missing.length === 0) return;
 
     (async () => {
@@ -1287,7 +1377,7 @@ function GalleryMain() {
               GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
             }
           }
-          await new Promise(r => setTimeout(r, 16));
+          await new Promise(r => setTimeout(r, 8));
         } catch (e) {
           console.warn('Thumbnail failed', e);
         }
@@ -1302,15 +1392,7 @@ function GalleryMain() {
     return () => {
       cancelled = true;
     };
-  }, [state]);
-
-  // The person clusters only change when the index changes (photos added,
-  // faces removed, or a label saved). `people()` is now O(1) when the array
-  // of images is identical, so re-running it on every unrelated redraw is
-  // pure wasted work. Keep a stable reference so this memo doesn't tear
-  // down and rebuild the People list on every `setState` from the indexer
-  // or the thumbnail loader.
-  const allPeople = useMemo(() => (state ? people(state) : []), [state]);
+  }, [allPeople]);
 
   // Synchronize selectedPerson if new photos/names are indexed in the background
   useEffect(() => {
@@ -1540,8 +1622,14 @@ function GalleryMain() {
 
     setSavingLabel(true);
     try {
-      const next = await namePerson(state, targetId, trimmed, targetPerson);
-      setState(next);
+      if (Platform.OS === 'android') {
+        await GalleryNative.setPersonNameDb(targetId, trimmed);
+        const freshPeople = await GalleryNative.getPeopleFromDb();
+        setDbPeople(freshPeople);
+      } else if (state) {
+        const next = await namePerson(state, targetId, trimmed, targetPerson);
+        setState(next);
+      }
       if (selectedPerson) {
         const isMatch =
           selectedPerson.id === targetId ||
@@ -2022,7 +2110,18 @@ function GalleryMain() {
 
   const handleResolvePersonMatch = useCallback(
     async (verdict: MergeVerdict) => {
-      if (!state || !ambiguousPair) return;
+      if (!ambiguousPair) return;
+      if (Platform.OS === 'android') {
+        await GalleryNative.resolvePersonMatchDb(
+          ambiguousPair.a.id,
+          ambiguousPair.b.id,
+          verdict,
+        );
+        const freshPeople = await GalleryNative.getPeopleFromDb();
+        setDbPeople(freshPeople);
+        return;
+      }
+      if (!state) return;
       const next = await resolvePersonMatch(
         state,
         ambiguousPair.a,

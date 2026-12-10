@@ -104,11 +104,19 @@ export const GalleryNative = {
         const results = await PermissionsAndroid.requestMultiple([
           'android.permission.READ_MEDIA_IMAGES' as never,
           'android.permission.READ_MEDIA_VIDEO' as never,
+          'android.permission.ACCESS_MEDIA_LOCATION' as never,
         ]);
         return (
           results['android.permission.READ_MEDIA_IMAGES'] ===
           PermissionsAndroid.RESULTS.GRANTED
         );
+      }
+      if (Platform.OS === 'android' && Platform.Version >= 29) {
+        const results = await PermissionsAndroid.requestMultiple([
+          name as never,
+          'android.permission.ACCESS_MEDIA_LOCATION' as never,
+        ]);
+        return results[name as never] === PermissionsAndroid.RESULTS.GRANTED;
       }
       const result = await PermissionsAndroid.request(name as never);
       return result === PermissionsAndroid.RESULTS.GRANTED;
@@ -175,4 +183,68 @@ export const GalleryNative = {
     const bytes = new Uint8Array(flat.buffer, flat.byteOffset, flat.byteLength);
     return Gallery.clusterEmbeddings(toBase64(bytes), n, dim, threshold);
   },
+
+  syncMediaAndMigrate: (): Promise<{
+    migrationStatus: string;
+    imagesImported: number;
+    facesImported: number;
+    totalActive: number;
+    inserted: number;
+    updated: number;
+    deleted: number;
+  }> => required(Gallery, 'Gallery').syncMediaAndMigrate(),
+
+  listMediaFromDb: (
+    limit: number,
+    offset: number,
+  ): Promise<{ items: GalleryImage[]; hasMore: boolean }> =>
+    required(Gallery, 'Gallery').listMediaFromDb(limit, offset),
+
+  getPendingFaceJobsDb: (limit: number): Promise<GalleryImage[]> =>
+    required(Gallery, 'Gallery').getPendingFaceJobsDb(limit),
+
+  saveFaceObservationsDb: (
+    mediaMsId: number,
+    faces: { bbox: [number, number, number, number]; score: number; kps: number[] }[],
+    embeddings: Float32Array[],
+  ): Promise<boolean> => {
+    const dim = embeddings[0]?.length ?? 512;
+    const flat = new Float32Array(embeddings.length * dim);
+    for (let i = 0; i < embeddings.length; i++) {
+      flat.set(embeddings[i], i * dim);
+    }
+    const bytes = new Uint8Array(flat.buffer, flat.byteOffset, flat.byteLength);
+    return required(Gallery, 'Gallery').saveFaceObservationsDb(
+      mediaMsId,
+      JSON.stringify(faces),
+      embeddings.length > 0 ? toBase64(bytes) : '',
+    );
+  },
+
+  failFaceJobDb: (mediaMsId: number, errorMsg: string): Promise<boolean> =>
+    required(Gallery, 'Gallery').failFaceJobDb(mediaMsId, errorMsg),
+
+  clusterFromDb: (threshold: number): Promise<number> =>
+    required(Gallery, 'Gallery').clusterFromDb(threshold),
+
+  getPeopleFromDb: (): Promise<
+    {
+      id: string;
+      name: string | null;
+      isFavorite?: boolean;
+      photos: { imageId: number; faceIndex: number; bbox: [number, number, number, number] }[];
+    }[]
+  > => required(Gallery, 'Gallery').getPeopleFromDb(),
+
+  setPersonNameDb: (stableUid: string, name: string): Promise<boolean> =>
+    required(Gallery, 'Gallery').setPersonNameDb(stableUid, name),
+
+  resolvePersonMatchDb: (uidA: string, uidB: string, verdict: string): Promise<boolean> =>
+    required(Gallery, 'Gallery').resolvePersonMatchDb(uidA, uidB, verdict),
+
+  getDeviceHealth: (): Promise<{
+    thermalStatus: number;
+    batteryPct: number;
+    isCharging: boolean;
+  }> => required(Gallery, 'Gallery').getDeviceHealth(),
 };

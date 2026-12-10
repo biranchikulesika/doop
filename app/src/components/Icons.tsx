@@ -559,3 +559,67 @@ export const IconArrowUp = createSvgIcon(
     </View>
   )
 );
+
+export const IconPlay = createSvgIcon(
+  (color) => <path d="M7 5.5L19 12L7 18.5Z" fill={color} stroke={color} strokeLinejoin="round" />,
+  (color, size) => (
+    <View
+      style={{
+        width: 0,
+        height: 0,
+        marginLeft: 2,
+        borderTopWidth: size * 0.3,
+        borderBottomWidth: size * 0.3,
+        borderLeftWidth: size * 0.5,
+        borderTopColor: 'transparent',
+        borderBottomColor: 'transparent',
+        borderLeftColor: color,
+      }}
+    />
+  )
+);
+
+export const IconPause = createSvgIcon(
+  (color) => (
+    <>
+      <path d="M8 5V19" stroke={color} strokeWidth={2.6} strokeLinecap="round" />
+      <path d="M16 5V19" stroke={color} strokeWidth={2.6} strokeLinecap="round" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 4 }}>
+      <View style={{ width: 3, height: size * 0.58, borderRadius: 1.5, backgroundColor: color }} />
+      <View style={{ width: 3, height: size * 0.58, borderRadius: 1.5, backgroundColor: color }} />
+    </View>
+  )
+);
+
+export const IconVolumeOn = createSvgIcon(
+  () => (
+    <>
+      <path d="M11 5L6 9H3V15H6L11 19V5Z" />
+      <path d="M15.5 8.5C16.8 9.8 16.8 14.2 15.5 15.5" />
+      <path d="M18.5 6C21 8.5 21 15.5 18.5 18" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.4, height: size * 0.4, backgroundColor: color, borderRadius: 2 }} />
+    </View>
+  )
+);
+
+export const IconVolumeMuted = createSvgIcon(
+  () => (
+    <>
+      <path d="M11 5L6 9H3V15H6L11 19V5Z" />
+      <path d="M16 9L21 15" />
+      <path d="M21 9L16 15" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.5, height: 2, backgroundColor: color, transform: [{ rotate: '45deg' }] }} />
+    </View>
+  )
+);

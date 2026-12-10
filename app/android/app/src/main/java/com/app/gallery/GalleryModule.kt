@@ -2,7 +2,9 @@ package com.app.gallery
 
 import android.content.ClipData
 import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -11,8 +13,13 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.location.Geocoder
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
 import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
 import com.facebook.react.bridge.Arguments
@@ -665,9 +672,23 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       // --- EXIF ------------------------------------------------------------
       var exif: ExifInterface? = null
       try {
-        contentResolver.openInputStream(uri)?.use { s -> exif = ExifInterface(s) }
+        val exifUri =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              try {
+                MediaStore.setRequireOriginal(uri)
+              } catch (_: Exception) {
+                uri
+              }
+            } else {
+              uri
+            }
+        contentResolver.openInputStream(exifUri)?.use { s -> exif = ExifInterface(s) }
       } catch (_: Exception) {
-        exif = null
+        try {
+          contentResolver.openInputStream(uri)?.use { s -> exif = ExifInterface(s) }
+        } catch (_: Exception) {
+          exif = null
+        }
       }
 
       var exifDateMs: Long? = null
@@ -1170,6 +1191,379 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       } catch (e: Exception) {
         promise.reject("cluster_failed", e.message, e)
       }
+    }
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* SQLite Intelligence Foundation Methods                                     */
+  /* -------------------------------------------------------------------------- */
+
+  @ReactMethod
+  fun syncMediaAndMigrate(promise: Promise) {
+    executor.execute {
+      try {
+        val db = GalleryDb.get(ctx)
+        val mig = db.migrateLegacyIndex(ctx.filesDir)
+        db.resetStuckRunningJobs()
+        val sync = db.syncMediaStore(contentResolver)
+
+        val res = Arguments.createMap()
+        res.putString("migrationStatus", mig.status)
+        res.putInt("imagesImported", mig.imagesImported)
+        res.putInt("facesImported", mig.facesImported)
+        res.putInt("totalActive", sync.totalActive)
+        res.putInt("inserted", sync.inserted)
+        res.putInt("updated", sync.updated)
+        res.putInt("deleted", sync.deleted)
+        promise.resolve(res)
+      } catch (e: Exception) {
+        promise.reject("sync_migrate_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun listMediaFromDb(limit: Int, offset: Int, promise: Promise) {
+    executor.execute {
+      try {
+        val db = GalleryDb.get(ctx).readableDatabase
+        val safeLimit = limit.coerceIn(1, 20000)
+        val safeOffset = offset.coerceAtLeast(0)
+        val arr = Arguments.createArray()
+        db.rawQuery(
+            """
+            SELECT mediastore_id, content_uri, bucket_name, width, height, duration_ms,
+                   date_taken_ms, date_modified_s, media_type
+            FROM media
+            WHERE is_deleted = 0
+            ORDER BY date_taken_ms DESC, id DESC
+            LIMIT ? OFFSET ?
+            """.trimIndent(),
+            arrayOf((safeLimit + 1).toString(), safeOffset.toString())).use { c ->
+          var count = 0
+          var hasMore = false
+          while (c.moveToNext()) {
+            if (count >= safeLimit) {
+              hasMore = true
+              break
+            }
+            count++
+            val msId = c.getLong(0)
+            val modS = c.getLong(7)
+            val m = Arguments.createMap()
+            m.putDouble("id", msId.toDouble())
+            m.putString("uri", c.getString(1))
+            m.putString("thumbUri", "content://com.app.gallery.thumb/$msId?mod=$modS")
+            if (!c.isNull(2)) m.putString("location", c.getString(2))
+            m.putInt("width", c.getInt(3))
+            m.putInt("height", c.getInt(4))
+            val dur = c.getLong(5)
+            if (dur > 0L) m.putDouble("durationMs", dur.toDouble())
+            m.putDouble("dateTaken", c.getLong(6).toDouble())
+            m.putString("mediaType", c.getString(8))
+            arr.pushMap(m)
+          }
+          val out = Arguments.createMap()
+          out.putArray("items", arr)
+          out.putBoolean("hasMore", hasMore)
+          promise.resolve(out)
+        }
+      } catch (e: Exception) {
+        promise.reject("db_list_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getPendingFaceJobsDb(limit: Int, promise: Promise) {
+    executor.execute {
+      try {
+        val db = GalleryDb.get(ctx).readableDatabase
+        val now = System.currentTimeMillis()
+        val arr = Arguments.createArray()
+        db.rawQuery(
+            """
+            SELECT m.mediastore_id, m.content_uri, m.date_taken_ms, m.bucket_name
+            FROM analysis_jobs j
+            JOIN media m ON m.id = j.media_id
+            WHERE j.task = 'face_detect'
+              AND j.status = 'pending'
+              AND j.next_retry_ms <= ?
+              AND m.is_deleted = 0
+              AND m.media_type = 'image'
+            ORDER BY j.priority ASC, m.date_taken_ms DESC, j.id ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(now.toString(), limit.coerceIn(1, 1000).toString())).use { c ->
+          while (c.moveToNext()) {
+            val m = Arguments.createMap()
+            m.putDouble("id", c.getLong(0).toDouble())
+            m.putString("uri", c.getString(1))
+            m.putDouble("dateTaken", c.getLong(2).toDouble())
+            if (!c.isNull(3)) m.putString("location", c.getString(3))
+            arr.pushMap(m)
+          }
+        }
+        promise.resolve(arr)
+      } catch (e: Exception) {
+        promise.reject("db_jobs_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun saveFaceObservationsDb(
+      mediaMsId: Double,
+      facesJson: String,
+      b64Embeddings: String,
+      promise: Promise,
+  ) {
+    executor.execute {
+      try {
+        val gdb = GalleryDb.get(ctx)
+        val db = gdb.writableDatabase
+        val msId = mediaMsId.toLong()
+        val now = System.currentTimeMillis()
+
+        var mediaId = -1L
+        db.rawQuery(
+            "SELECT id FROM media WHERE mediastore_id = ? AND media_type = 'image' LIMIT 1",
+            arrayOf(msId.toString())).use { c ->
+          if (c.moveToFirst()) mediaId = c.getLong(0)
+        }
+        if (mediaId < 0L) {
+          promise.resolve(false)
+          return@execute
+        }
+
+        val arr = JSONArray(facesJson)
+        val count = arr.length()
+        val embFloats =
+            if (count > 0 && b64Embeddings.isNotEmpty()) {
+              val bytes = Base64.decode(b64Embeddings, Base64.DEFAULT)
+              val f = FloatArray(bytes.size / 4)
+              ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(f)
+              f
+            } else FloatArray(0)
+        val dim = GalleryDb.EMBEDDING_DIM
+
+        db.beginTransaction()
+        try {
+          for (i in 0 until count) {
+            val obj = arr.getJSONObject(i)
+            val bbox = obj.getJSONArray("bbox")
+            val x1 = bbox.getDouble(0).toFloat()
+            val y1 = bbox.getDouble(1).toFloat()
+            val x2 = bbox.getDouble(2).toFloat()
+            val y2 = bbox.getDouble(3).toFloat()
+            val score = obj.optDouble("score", 0.9).toFloat()
+            val kps = obj.optJSONArray("kps")?.toString() ?: "[]"
+            val q = gdb.computeFaceQuality(x1, y1, x2, y2, score)
+
+            db.execSQL(
+                """
+                INSERT OR REPLACE INTO faces(media_id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,
+                                             landmarks_json, det_score, quality_score, det_model_id,
+                                             det_version, created_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf(mediaId, i, x1, y1, x2, y2, kps, score, q, GalleryDb.DET_MODEL_ID, GalleryDb.DET_MODEL_VER, now))
+
+            var faceId = -1L
+            db.rawQuery(
+                "SELECT id FROM faces WHERE media_id=? AND face_index=? AND det_model_id=? AND det_version=?",
+                arrayOf(mediaId.toString(), i.toString(), GalleryDb.DET_MODEL_ID, GalleryDb.DET_MODEL_VER)).use { c ->
+              if (c.moveToFirst()) faceId = c.getLong(0)
+            }
+            if (faceId > 0L && (i + 1) * dim <= embFloats.size) {
+              val emb = embFloats.copyOfRange(i * dim, (i + 1) * dim)
+              db.execSQL(
+                  "INSERT OR REPLACE INTO face_embeddings(face_id, model_id, model_version, dim, dtype, is_normalized, vector_blob) VALUES (?, ?, ?, ?, 'float32', 1, ?)",
+                  arrayOf(faceId, GalleryDb.REC_MODEL_ID, GalleryDb.REC_MODEL_VER, dim, gdb.floatArrayToBlob(emb)))
+            }
+          }
+
+          db.execSQL(
+              "UPDATE analysis_jobs SET status='done', updated_at_ms=? WHERE media_id=? AND task='face_detect'",
+              arrayOf(now, mediaId))
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("db_save_faces_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun failFaceJobDb(mediaMsId: Double, errorMsg: String, promise: Promise) {
+    executor.execute {
+      try {
+        GalleryDb.get(ctx).failJobWithBackoff(mediaMsId.toLong(), "face_detect", errorMsg)
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("db_fail_job_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun clusterFromDb(threshold: Double, promise: Promise) {
+    executor.execute {
+      try {
+        val count = GalleryDb.get(ctx).clusterFromDb(threshold)
+        promise.resolve(count)
+      } catch (e: Exception) {
+        promise.reject("db_cluster_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getPeopleFromDb(promise: Promise) {
+    executor.execute {
+      try {
+        val db = GalleryDb.get(ctx).readableDatabase
+        val peopleMap = LinkedHashMap<Long, WritableMap>()
+        val photosMap = HashMap<Long, WritableArray>()
+
+        db.rawQuery(
+            """
+            SELECT p.id, p.stable_uid, p.name, p.is_favorite,
+                   m.mediastore_id, f.face_index, f.bbox_x1, f.bbox_y1, f.bbox_x2, f.bbox_y2
+            FROM persons p
+            JOIN person_faces pf ON pf.person_id = p.id
+            JOIN faces f ON f.id = pf.face_id
+            JOIN media m ON m.id = f.media_id
+            WHERE p.is_hidden = 0 AND m.is_deleted = 0
+            ORDER BY p.id ASC, m.date_taken_ms DESC
+            """.trimIndent(),
+            null).use { c ->
+          while (c.moveToNext()) {
+            val pid = c.getLong(0)
+            var pObj = peopleMap[pid]
+            if (pObj == null) {
+              pObj = Arguments.createMap()
+              pObj.putString("id", c.getString(1))
+              if (!c.isNull(2)) pObj.putString("name", c.getString(2)) else pObj.putNull("name")
+              pObj.putBoolean("isFavorite", c.getInt(3) == 1)
+              peopleMap[pid] = pObj
+              photosMap[pid] = Arguments.createArray()
+            }
+            val ph = Arguments.createMap()
+            ph.putDouble("imageId", c.getLong(4).toDouble())
+            ph.putInt("faceIndex", c.getInt(5))
+            val bbox = Arguments.createArray()
+            bbox.pushDouble(c.getDouble(6))
+            bbox.pushDouble(c.getDouble(7))
+            bbox.pushDouble(c.getDouble(8))
+            bbox.pushDouble(c.getDouble(9))
+            ph.putArray("bbox", bbox)
+            photosMap[pid]!!.pushMap(ph)
+          }
+        }
+
+        val list = ArrayList<Pair<Int, WritableMap>>(peopleMap.size)
+        for ((pid, pObj) in peopleMap) {
+          val photos = photosMap[pid]!!
+          pObj.putArray("photos", photos)
+          list.add(photos.size() to pObj)
+        }
+        list.sortByDescending { it.first }
+        val out = Arguments.createArray()
+        for ((_, pObj) in list) out.pushMap(pObj)
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("db_people_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setPersonNameDb(stableUid: String, name: String, promise: Promise) {
+    executor.execute {
+      try {
+        val db = GalleryDb.get(ctx).writableDatabase
+        val now = System.currentTimeMillis()
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+          db.execSQL("UPDATE persons SET name = NULL, updated_at_ms = ? WHERE stable_uid = ?", arrayOf(now, stableUid))
+        } else {
+          db.execSQL("UPDATE persons SET name = ?, updated_at_ms = ? WHERE stable_uid = ?", arrayOf(trimmed, now, stableUid))
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("db_rename_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun resolvePersonMatchDb(uidA: String, uidB: String, verdict: String, promise: Promise) {
+    executor.execute {
+      try {
+        val db = GalleryDb.get(ctx).writableDatabase
+        val now = System.currentTimeMillis()
+        val a = if (uidA < uidB) uidA else uidB
+        val b = if (uidA < uidB) uidB else uidA
+        db.beginTransaction()
+        try {
+          db.execSQL(
+              "INSERT OR REPLACE INTO person_verdicts(person_a_uid, person_b_uid, verdict, updated_at_ms) VALUES (?, ?, ?, ?)",
+              arrayOf(a, b, verdict, now))
+          if (verdict == "same") {
+            var idA = -1L
+            var idB = -1L
+            db.rawQuery("SELECT id FROM persons WHERE stable_uid = ?", arrayOf(uidA)).use { c ->
+              if (c.moveToFirst()) idA = c.getLong(0)
+            }
+            db.rawQuery("SELECT id FROM persons WHERE stable_uid = ?", arrayOf(uidB)).use { c ->
+              if (c.moveToFirst()) idB = c.getLong(0)
+            }
+            if (idA > 0L && idB > 0L && idA != idB) {
+              db.execSQL(
+                  "UPDATE person_faces SET person_id = ?, assignment_src = 'manual_merge', is_locked = 1, updated_at_ms = ? WHERE person_id = ?",
+                  arrayOf(idA, now, idB))
+              db.execSQL(
+                  "UPDATE person_faces SET is_locked = 1, updated_at_ms = ? WHERE person_id = ?",
+                  arrayOf(now, idA))
+              db.execSQL("DELETE FROM persons WHERE id = ?", arrayOf(idB))
+            }
+          }
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("db_verdict_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getDeviceHealth(promise: Promise) {
+    try {
+      val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      val thermal =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null) pm.currentThermalStatus
+          else 0
+      val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+      val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+      val statusIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+      val status = statusIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+      val isCharging =
+          status == BatteryManager.BATTERY_STATUS_CHARGING ||
+              status == BatteryManager.BATTERY_STATUS_FULL
+      val res = Arguments.createMap()
+      res.putInt("thermalStatus", thermal)
+      res.putInt("batteryPct", pct)
+      res.putBoolean("isCharging", isCharging)
+      promise.resolve(res)
+    } catch (e: Exception) {
+      promise.reject("health_failed", e.message, e)
     }
   }
 }

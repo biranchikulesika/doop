@@ -93,14 +93,16 @@ class GalleryThumbnailProvider : ContentProvider() {
     }
     val idStr = uri.lastPathSegment ?: throw FileNotFoundException("missing id in $uri")
     val id = idStr.toLongOrNull() ?: throw FileNotFoundException("bad id '$idStr'")
+    val mod = uri.getQueryParameter("mod")?.toLongOrNull() ?: 0L
     val size = REQUESTED_SIZE
-    val key = "$id:$size"
+    val key = "$id:$mod:$size"
 
     // 1) memory hit — stream the encoded bytes through a pipe.
     memThumbs.get(key)?.let { return serveBytes(it) }
 
     // 2) disk hit — open the cached JPEG directly, no thread involved.
-    val cachedFile = File(thumbsDir, "$id.jpg")
+    val fileName = if (mod > 0L) "${id}_${mod}.jpg" else "$id.jpg"
+    val cachedFile = File(thumbsDir, fileName)
     if (cachedFile.exists() && cachedFile.length() > 0) {
       return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
     }

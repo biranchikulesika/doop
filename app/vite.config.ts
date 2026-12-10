@@ -11,6 +11,10 @@ export default defineConfig({
         find: 'react-native/Libraries/Utilities/codegenNativeComponent',
         replacement: path.resolve(__dirname, 'web/codegenNativeComponentStub.js'),
       },
+      {
+        find: /^react-native-svg$/,
+        replacement: path.resolve(__dirname, 'web/reactNativeSvgStub.js'),
+      },
       // Anchored so it only rewrites the bare specifier. A plain string alias is a
       // prefix match and would also rewrite deep `react-native/Libraries/...` imports,
       // which don't exist in react-native-web.
