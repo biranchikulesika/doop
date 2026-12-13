@@ -1,6 +1,7 @@
 package com.app.gallery
 
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -513,6 +514,92 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     }
   }
 
+  @ReactMethod
+  fun copyToClipboard(uri: String, promise: Promise) {
+    try {
+      val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      val clip = ClipData.newUri(ctx.contentResolver, "Image", Uri.parse(uri))
+      cm.setPrimaryClip(clip)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("copy_failed", e)
+    }
+  }
+
+  /**
+   * Detects Samsung MotionPhoto_Data or Google XMP embedded MP4 tail in a JPEG
+   * and extracts it to cacheDir/motion_photos/<id>.mp4 for inline playback.
+   */
+  @ReactMethod
+  fun extractMotionPhotoVideo(id: Double, promise: Promise) {
+    executor.execute {
+      try {
+        val msId = id.toLong()
+        val cacheDir = java.io.File(ctx.cacheDir, "motion_photos").apply { mkdirs() }
+        val outFile = java.io.File(cacheDir, "$msId.mp4")
+        if (outFile.exists() && outFile.length() > 1024L) {
+          val map = Arguments.createMap()
+          map.putBoolean("isMotionPhoto", true)
+          map.putString("uri", "file://${outFile.absolutePath}")
+          promise.resolve(map)
+          return@execute
+        }
+
+        val mediaUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, msId)
+        val bytes = contentResolver.openInputStream(mediaUri)?.use { it.readBytes() }
+        if (bytes == null || bytes.size < 4096) {
+          val map = Arguments.createMap()
+          map.putBoolean("isMotionPhoto", false)
+          promise.resolve(map)
+          return@execute
+        }
+
+        // Look for Samsung MotionPhoto_Data marker or MP4 'ftyp' box after JPEG EOI.
+        var videoStart = -1
+        val marker = "MotionPhoto_Data".toByteArray(Charsets.US_ASCII)
+        for (i in 0 until bytes.size - marker.size) {
+          var match = true
+          for (j in marker.indices) {
+            if (bytes[i + j] != marker[j]) { match = false; break }
+          }
+          if (match) {
+            videoStart = i + marker.size
+            break
+          }
+        }
+        if (videoStart < 0) {
+          // Fallback: scan for MP4 'ftyp' box header (size bytes + "ftyp") in the second half.
+          val startScan = bytes.size / 4
+          for (i in startScan until bytes.size - 8) {
+            if (bytes[i] == 'f'.code.toByte() && bytes[i + 1] == 't'.code.toByte() &&
+                bytes[i + 2] == 'y'.code.toByte() && bytes[i + 3] == 'p'.code.toByte() && i >= 4) {
+              videoStart = i - 4
+              break
+            }
+          }
+        }
+
+        if (videoStart > 0 && bytes.size - videoStart > 8192) {
+          java.io.FileOutputStream(outFile).use { out ->
+            out.write(bytes, videoStart, bytes.size - videoStart)
+          }
+          val map = Arguments.createMap()
+          map.putBoolean("isMotionPhoto", true)
+          map.putString("uri", "file://${outFile.absolutePath}")
+          promise.resolve(map)
+        } else {
+          val map = Arguments.createMap()
+          map.putBoolean("isMotionPhoto", false)
+          promise.resolve(map)
+        }
+      } catch (e: Exception) {
+        val map = Arguments.createMap()
+        map.putBoolean("isMotionPhoto", false)
+        promise.resolve(map)
+      }
+    }
+  }
+
   /**
    * Permanently delete a photo from the gallery.
    *
@@ -915,7 +1002,8 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         return result
       }
 
-      val loaded = load(id, targetMaxEdge)
+      val loadMaxEdge = minOf(maxOf(targetMaxEdge * 4, 1280), 2048)
+      val loaded = load(id, loadMaxEdge)
       val bitmap = loaded.bitmap
       val origMax = maxOf(loaded.orientedW, loaded.orientedH).toFloat()
       val detScale = minOf(640f, origMax) / origMax
@@ -965,7 +1053,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
 
       val tmpFile = java.io.File(thumbsDir, "$fileName.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
       java.io.FileOutputStream(tmpFile).use { out ->
-        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 90, out)
       }
       if (!tmpFile.renameTo(cachedFile)) {
         if (!cachedFile.exists()) {
@@ -1199,25 +1287,21 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   /* -------------------------------------------------------------------------- */
 
   @ReactMethod
-  fun syncMediaAndMigrate(promise: Promise) {
+  fun syncMedia(promise: Promise) {
     executor.execute {
       try {
         val db = GalleryDb.get(ctx)
-        val mig = db.migrateLegacyIndex(ctx.filesDir)
         db.resetStuckRunningJobs()
         val sync = db.syncMediaStore(contentResolver)
 
         val res = Arguments.createMap()
-        res.putString("migrationStatus", mig.status)
-        res.putInt("imagesImported", mig.imagesImported)
-        res.putInt("facesImported", mig.facesImported)
         res.putInt("totalActive", sync.totalActive)
         res.putInt("inserted", sync.inserted)
         res.putInt("updated", sync.updated)
         res.putInt("deleted", sync.deleted)
         promise.resolve(res)
       } catch (e: Exception) {
-        promise.reject("sync_migrate_failed", e.message, e)
+        promise.reject("sync_failed", e.message, e)
       }
     }
   }
@@ -1327,7 +1411,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
 
         var mediaId = -1L
         db.rawQuery(
-            "SELECT id FROM media WHERE mediastore_id = ? AND media_type = 'image' LIMIT 1",
+            "SELECT id FROM media WHERE mediastore_id = ? AND media_type = 'image' AND is_deleted = 0 LIMIT 1",
             arrayOf(msId.toString())).use { c ->
           if (c.moveToFirst()) mediaId = c.getLong(0)
         }
@@ -1432,7 +1516,8 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         db.rawQuery(
             """
             SELECT p.id, p.stable_uid, p.name, p.is_favorite,
-                   m.mediastore_id, f.face_index, f.bbox_x1, f.bbox_y1, f.bbox_x2, f.bbox_y2
+                   m.mediastore_id, f.face_index, f.bbox_x1, f.bbox_y1, f.bbox_x2, f.bbox_y2,
+                   p.entity_type
             FROM persons p
             JOIN person_faces pf ON pf.person_id = p.id
             JOIN faces f ON f.id = pf.face_id
@@ -1449,6 +1534,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
               pObj.putString("id", c.getString(1))
               if (!c.isNull(2)) pObj.putString("name", c.getString(2)) else pObj.putNull("name")
               pObj.putBoolean("isFavorite", c.getInt(3) == 1)
+              pObj.putString("entityType", if (!c.isNull(10)) c.getString(10) else "person")
               peopleMap[pid] = pObj
               photosMap[pid] = Arguments.createArray()
             }

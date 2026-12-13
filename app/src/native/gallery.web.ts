@@ -107,14 +107,14 @@ export const GalleryNative = {
     ];
 
     const base: GalleryImage[] = [
-      { id: 1, uri: DEMO_AVATARS["1:0"], width: 1200, height: 1600, dateTaken: now - day * 1, mediaType: 'image' },
-      { id: 2, uri: DEMO_AVATARS["2:0"], width: 1200, height: 1600, dateTaken: now - day * 3, mediaType: 'image' },
-      { id: 3, uri: DEMO_AVATARS["3:0"], width: 1200, height: 1600, dateTaken: now - day * 5, mediaType: 'image' },
-      { id: 4, uri: DEMO_AVATARS["4:0"], width: 1200, height: 1600, dateTaken: now - day * 8, mediaType: 'image' },
-      { id: 5, uri: DEMO_AVATARS["5:0"], width: 1200, height: 1600, dateTaken: now - day * 12, mediaType: 'image' },
-      { id: 6, uri: DEMO_AVATARS["6:0"], width: 1600, height: 1200, dateTaken: now - day * 15, mediaType: 'image' },
-      { id: 7, uri: DEMO_AVATARS["7:0"], width: 1200, height: 1600, dateTaken: now - day * 18, mediaType: 'image' },
-      { id: 8, uri: DEMO_AVATARS["8:0"], width: 1600, height: 900, dateTaken: now - day * 25, mediaType: 'image' },
+      { id: 1, uri: DEMO_AVATARS["1:0"], width: 1200, height: 1600, dateTaken: now - day * 1, location: 'Bhubaneswar', mediaType: 'image' },
+      { id: 2, uri: DEMO_AVATARS["2:0"], width: 1200, height: 1600, dateTaken: now - day * 3, location: 'Camera', mediaType: 'image' },
+      { id: 3, uri: DEMO_AVATARS["3:0"], width: 1200, height: 1600, dateTaken: now - day * 5, location: 'Puri Beach', mediaType: 'image' },
+      { id: 4, uri: DEMO_AVATARS["4:0"], width: 1200, height: 1600, dateTaken: now - day * 8, location: 'Bhubaneswar', mediaType: 'image' },
+      { id: 5, uri: DEMO_AVATARS["5:0"], width: 1200, height: 1600, dateTaken: now - day * 12, location: 'Camera', mediaType: 'image' },
+      { id: 6, uri: DEMO_AVATARS["6:0"], width: 1600, height: 1200, dateTaken: now - day * 15, location: 'Puri Beach', mediaType: 'image' },
+      { id: 7, uri: DEMO_AVATARS["7:0"], width: 1200, height: 1600, dateTaken: now - day * 18, location: 'Bhubaneswar', mediaType: 'image' },
+      { id: 8, uri: DEMO_AVATARS["8:0"], width: 1600, height: 900, dateTaken: now - day * 25, location: 'Konark', mediaType: 'image' },
       ...extraSeeds.map(s => ({
         id: s.id,
         uri: s.uri,
@@ -162,35 +162,16 @@ export const GalleryNative = {
         if (name === "face_index.json") {
           try {
             const parsed = JSON.parse(val);
-            if (Array.isArray(parsed?.images)) {
-              let cleaned = false;
-              for (const img of parsed.images) {
-                if (!Array.isArray(img?.faces)) continue;
-                const filtered = img.faces.filter((f: any) => {
-                  const e = f?.embedding;
-                  const isOldWebMock =
-                    Array.isArray(e) &&
-                    e.length === 512 &&
-                    Math.abs(e[0] - 0.01) < 1e-6 &&
-                    Math.abs(e[1] - 0.01) < 1e-6 &&
-                    Math.abs(e[511] - 0.01) < 1e-6;
-                  if (isOldWebMock) cleaned = true;
-                  return !isOldWebMock;
-                });
-                img.faces = filtered;
-              }
-              if (cleaned) {
-                delete parsed.clusters;
-                const next = JSON.stringify(parsed);
-                localStorage.setItem(`facegallery_${name}`, next);
-                return next;
-              }
-            }
+            const hasFaces =
+              Array.isArray(parsed?.images) &&
+              parsed.images.some((img: any) => Array.isArray(img?.faces) && img.faces.length > 0);
+            if (hasFaces) return val;
           } catch {
-            // Fall through and return raw value if JSON parse fails.
+            // Fall through to pre-seeded demo data.
           }
+        } else {
+          return val;
         }
-        return val;
       }
       // Pre-seed default people state for instant preview on web
       if (name === "face_index.json") {
@@ -322,12 +303,23 @@ export const GalleryNative = {
     };
   },
   sharePhoto: async (_mimeType: string, _uri: string): Promise<void> => {},
+  copyToClipboard: async (uri: string): Promise<boolean> => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(uri);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  },
+  extractMotionPhotoVideo: async (_id: number): Promise<{ isMotionPhoto: boolean; uri?: string }> => ({
+    isMotionPhoto: false,
+  }),
   deletePhoto: async (_id: number): Promise<boolean> => true,
   clusterEmbeddings: async () => null,
-  syncMediaAndMigrate: async () => ({
-    migrationStatus: 'web',
-    imagesImported: 0,
-    facesImported: 0,
+  syncMedia: async () => ({
     totalActive: 0,
     inserted: 0,
     updated: 0,

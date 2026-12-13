@@ -3,7 +3,6 @@ import {
   Animated,
   BackHandler,
   Dimensions,
-  Easing,
   FlatList,
   Image,
   Linking,
@@ -18,10 +17,11 @@ import {
 } from 'react-native';
 import { GalleryNative } from '../native/gallery';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { colors, radii, spacing, typography, webGlass } from '../theme/tokens';
+import { colors, motion, radii, spacing, typography, webGlass } from '../theme/tokens';
 import {
   IconHeart,
   IconShare,
+  IconCopy,
   IconDelete,
   IconBack,
   IconPlay,
@@ -52,7 +52,7 @@ const NativeGalleryVideoView: React.ComponentType<{
       require('react-native').requireNativeComponent('GalleryVideoView')
     : null;
 
-export type ViewerPhoto = {
+export type ViewerMedia = {
   id: number;
   uri: string;
   thumbUri?: string;
@@ -60,6 +60,8 @@ export type ViewerPhoto = {
   height?: number;
   mediaType?: 'image' | 'video';
   durationMs?: number;
+  burstCount?: number;
+  burstItems?: ViewerMedia[];
 };
 
 export type ViewerFacePerson = {
@@ -71,14 +73,15 @@ export type ViewerFacePerson = {
 
 type Metadata = Record<string, unknown>;
 
-type PhotoViewerProps = {
-  photos: ViewerPhoto[];
+type MediaViewerProps = {
+  photos: ViewerMedia[];
   index: number;
+  sourceRect?: { x: number; y: number; width: number; height: number } | null;
   favorites?: Record<string, boolean>;
   onClose: () => void;
-  onShare: (photo: ViewerPhoto, mimeType?: string) => void;
-  onHeartToggle: (photo: ViewerPhoto) => void;
-  onDelete: (photo: ViewerPhoto) => void;
+  onShare: (photo: ViewerMedia, mimeType?: string) => void;
+  onHeartToggle: (photo: ViewerMedia) => void;
+  onDelete: (photo: ViewerMedia) => void;
   onIndexChange?: (i: number) => void;
   getFacesForPhoto?: (photoId: number) => ViewerFacePerson[];
   onOpenPerson?: (face: ViewerFacePerson) => void;
@@ -265,9 +268,10 @@ function MapPreview({
 
 // ---------------------------------------------------------------------------
 
-function PhotoViewer({
+function MediaViewer({
   photos,
   index,
+  sourceRect,
   favorites,
   onClose,
   onShare,
@@ -277,7 +281,7 @@ function PhotoViewer({
   getFacesForPhoto,
   onOpenPerson,
   onLabelPerson,
-}: PhotoViewerProps) {
+}: MediaViewerProps) {
   const [currentIndex, setCurrentIndex] = useState(() =>
     Math.max(0, Math.min(index, photos.length - 1))
   );
@@ -310,6 +314,73 @@ function PhotoViewer({
   const photoTY = useRef(new Animated.Value(0)).current;
   const panelY = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
   const chromeOpacity = useRef(new Animated.Value(1)).current;
+  const enterProgress = useRef(new Animated.Value(0)).current;
+  const morphClosingRef = useRef(false);
+
+  useEffect(() => {
+    Animated.timing(enterProgress, {
+      toValue: 1,
+      duration: 260,
+      easing: motion.easing.easeOut,
+      useNativeDriver: true,
+    }).start();
+  }, [enterProgress]);
+
+  const handleClose = useCallback(() => {
+    if (morphClosingRef.current) return;
+    morphClosingRef.current = true;
+    Animated.timing(enterProgress, {
+      toValue: 0,
+      duration: 210,
+      easing: motion.easing.easeIn,
+      useNativeDriver: true,
+    }).start(() => onClose());
+  }, [enterProgress, onClose]);
+
+  const morphStyle = useMemo(() => {
+    if (!sourceRect || sourceRect.width <= 0 || sourceRect.height <= 0) {
+      return {
+        opacity: enterProgress,
+        transform: [
+          {
+            scale: enterProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [0.92, 1],
+            }),
+          },
+        ],
+      };
+    }
+    const startScale = Math.max(0.16, Math.min(0.9, sourceRect.width / Math.max(1, pageWidth)));
+    const startDX = sourceRect.x + sourceRect.width / 2 - pageWidth / 2;
+    const startDY = sourceRect.y + sourceRect.height / 2 - pageHeight / 2;
+    return {
+      opacity: enterProgress.interpolate({
+        inputRange: [0, 0.12, 1],
+        outputRange: [0.5, 1, 1],
+      }),
+      transform: [
+        {
+          translateX: enterProgress.interpolate({
+            inputRange: [0, 1],
+            outputRange: [startDX, 0],
+          }),
+        },
+        {
+          translateY: enterProgress.interpolate({
+            inputRange: [0, 1],
+            outputRange: [startDY, 0],
+          }),
+        },
+        {
+          scale: enterProgress.interpolate({
+            inputRange: [0, 1],
+            outputRange: [startScale, 1],
+          }),
+        },
+      ],
+    };
+  }, [enterProgress, sourceRect, pageWidth, pageHeight]);
 
   const backdropOpacity = useMemo(
     () =>
@@ -361,7 +432,7 @@ function PhotoViewer({
   const isPagingRef = useRef(false);
   const isClosingRef = useRef(false);
   const wheelCooldownRef = useRef(0);
-  const stripRef = useRef<FlatList<ViewerPhoto> | null>(null);
+  const stripRef = useRef<FlatList<ViewerMedia> | null>(null);
   const isScrubbingStripRef = useRef(false);
 
   // Latest render values, readable from the (created-once) responders.
@@ -395,9 +466,33 @@ function PhotoViewer({
   useLayoutEffect(() => {
     carouselX.setValue(-currentIndex * pageStep);
     isPagingRef.current = false;
-  }, [pageStep, carouselX]);
+  }, [pageStep, carouselX, currentIndex]);
 
-  const currentPhoto: ViewerPhoto | undefined = photos[currentIndex];
+  const currentPhoto: ViewerMedia | undefined = photos[currentIndex];
+  const [motionVideoUri, setMotionVideoUri] = useState<string | null>(null);
+  const [motionPlaying, setMotionPlaying] = useState(false);
+  const [burstStripOpen, setBurstStripOpen] = useState(false);
+  const [activeBurstItem, setActiveBurstItem] = useState<ViewerMedia | null>(null);
+
+  useEffect(() => {
+    setBurstStripOpen(false);
+    setActiveBurstItem(null);
+  }, [currentIndex]);
+
+  useEffect(() => {
+    setMotionVideoUri(null);
+    setMotionPlaying(false);
+    if (!currentPhoto || currentPhoto.mediaType === 'video' || Platform.OS !== 'android') return;
+    let cancelled = false;
+    GalleryNative.extractMotionPhotoVideo(currentPhoto.id)
+      .then(res => {
+        if (!cancelled && res.isMotionPhoto && res.uri) setMotionVideoUri(res.uri);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPhoto]);
 
   // Displayed content size at scale 1 (resizeMode contain) — used for
   // pan clamping. Falls back to the full screen until dimensions are known.
@@ -470,7 +565,7 @@ function PhotoViewer({
   );
 
   const resetZoom = useCallback(
-    (duration = 180) => {
+    (duration = motion.duration.base) => {
       scaleRef.current = 1;
       txRef.current = 0;
       tyRef.current = 0;
@@ -478,10 +573,21 @@ function PhotoViewer({
         Animated.timing(photoScale, {
           toValue: 1,
           duration,
+          easing: motion.easing.easeOut,
           useNativeDriver: true,
         }),
-        Animated.timing(photoTX, { toValue: 0, duration, useNativeDriver: true }),
-        Animated.timing(photoTY, { toValue: 0, duration, useNativeDriver: true }),
+        Animated.timing(photoTX, {
+          toValue: 0,
+          duration,
+          easing: motion.easing.easeOut,
+          useNativeDriver: true,
+        }),
+        Animated.timing(photoTY, {
+          toValue: 0,
+          duration,
+          easing: motion.easing.easeOut,
+          useNativeDriver: true,
+        }),
       ]).start();
     },
     [photoScale, photoTX, photoTY]
@@ -492,12 +598,14 @@ function PhotoViewer({
     Animated.parallel([
       Animated.timing(photoTX, {
         toValue: txRef.current,
-        duration: 160,
+        duration: motion.duration.base,
+        easing: motion.easing.easeOut,
         useNativeDriver: true,
       }),
       Animated.timing(photoTY, {
         toValue: tyRef.current,
-        duration: 160,
+        duration: motion.duration.base,
+        easing: motion.easing.easeOut,
         useNativeDriver: true,
       }),
     ]).start();
@@ -530,8 +638,8 @@ function PhotoViewer({
       isPagingRef.current = true;
       Animated.timing(carouselX, {
         toValue: targetX,
-        duration: 220,
-        easing: Easing.out(Easing.cubic),
+        duration: motion.duration.slow,
+        easing: motion.easing.easeOut,
         useNativeDriver: true,
       }).start(({ finished }) => {
         isPagingRef.current = false;
@@ -548,7 +656,7 @@ function PhotoViewer({
     if (Platform.OS !== 'web' || typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (latest.current.showingMetadata) {
-        if (e.key === 'Escape') closeMetadata();
+        if (e.key === 'Escape') setShowingMetadata(false);
         return;
       }
       if (e.key === 'ArrowRight') {
@@ -566,7 +674,7 @@ function PhotoViewer({
   const handleDoubleTap = useCallback(
     (pageX: number, pageY: number) => {
       if (scaleRef.current > 1.05) {
-        resetZoom(200);
+        resetZoom(motion.duration.base);
         return;
       }
       const target = 2.5;
@@ -580,18 +688,20 @@ function PhotoViewer({
       Animated.parallel([
         Animated.timing(photoScale, {
           toValue: target,
-          duration: 220,
-          easing: Easing.out(Easing.cubic),
+          duration: motion.duration.base,
+          easing: motion.easing.easeOut,
           useNativeDriver: true,
         }),
         Animated.timing(photoTX, {
           toValue: txRef.current,
-          duration: 220,
+          duration: motion.duration.base,
+          easing: motion.easing.easeOut,
           useNativeDriver: true,
         }),
         Animated.timing(photoTY, {
           toValue: tyRef.current,
-          duration: 220,
+          duration: motion.duration.base,
+          easing: motion.easing.easeOut,
           useNativeDriver: true,
         }),
       ]).start();
@@ -605,8 +715,8 @@ function PhotoViewer({
     dismissY.stopAnimation();
     Animated.timing(dismissY, {
       toValue: SCREEN_HEIGHT * 0.72,
-      duration: 220,
-      easing: Easing.out(Easing.cubic),
+      duration: motion.duration.base,
+      easing: motion.easing.easeIn,
       useNativeDriver: true,
     }).start(() => {
       latest.current.onClose();
@@ -631,13 +741,14 @@ function PhotoViewer({
     Animated.parallel([
       Animated.timing(panelY, {
         toValue: 0,
-        duration: 320,
-        easing: Easing.out(Easing.cubic),
+        duration: motion.duration.medium,
+        easing: motion.easing.easeOut,
         useNativeDriver: true,
       }),
       Animated.timing(chromeOpacity, {
         toValue: 0,
-        duration: 150,
+        duration: motion.duration.fast,
+        easing: motion.easing.easeIn,
         useNativeDriver: true,
       }),
     ]).start();
@@ -651,13 +762,14 @@ function PhotoViewer({
     Animated.parallel([
       Animated.timing(panelY, {
         toValue: SCREEN_HEIGHT,
-        duration: 260,
-        easing: Easing.in(Easing.cubic),
+        duration: motion.duration.base,
+        easing: motion.easing.easeIn,
         useNativeDriver: true,
       }),
       Animated.timing(chromeOpacity, {
         toValue: 1,
-        duration: 220,
+        duration: motion.duration.base,
+        easing: motion.easing.easeOut,
         useNativeDriver: true,
       }),
     ]).start(({ finished }) => {
@@ -673,8 +785,8 @@ function PhotoViewer({
     chromeOpacity.stopAnimation();
     Animated.timing(chromeOpacity, {
       toValue: next ? 0 : 1,
-      duration: 180,
-      easing: Easing.out(Easing.cubic),
+      duration: next ? motion.duration.fast : motion.duration.base,
+      easing: next ? motion.easing.easeIn : motion.easing.easeOut,
       useNativeDriver: true,
     }).start();
   }, [chromeOpacity]);
@@ -763,7 +875,7 @@ function PhotoViewer({
 
           if (mode === 'pinch') {
             gesture.pinchDist = 0;
-            if (scaleRef.current < 1.05) resetZoom(180);
+            if (scaleRef.current < 1.05) resetZoom(motion.duration.base);
             else settlePan();
             return;
           }
@@ -803,8 +915,8 @@ function PhotoViewer({
             } else {
               Animated.timing(carouselX, {
                 toValue: -i * step,
-                duration: 200,
-                easing: Easing.out(Easing.cubic),
+                duration: motion.duration.base,
+                easing: motion.easing.easeOut,
                 useNativeDriver: true,
               }).start();
             }
@@ -836,8 +948,8 @@ function PhotoViewer({
             const { currentIndex: i, pageStep: step } = latest.current;
             Animated.timing(carouselX, {
               toValue: -i * step,
-              duration: 200,
-              easing: Easing.out(Easing.cubic),
+              duration: motion.duration.base,
+              easing: motion.easing.easeOut,
               useNativeDriver: true,
             }).start();
           } else if (gesture.mode === 'pan') {
@@ -861,6 +973,10 @@ function PhotoViewer({
       openMetadata,
       closeMetadata,
       toggleChrome,
+      carouselX,
+      closeViewerAnimated,
+      dismissY,
+      snapBackDismiss,
     ]
   );
 
@@ -884,15 +1000,16 @@ function PhotoViewer({
           else
             Animated.timing(panelY, {
               toValue: 0,
-              duration: 200,
-              easing: Easing.out(Easing.cubic),
+              duration: motion.duration.base,
+              easing: motion.easing.easeOut,
               useNativeDriver: true,
             }).start();
         },
         onPanResponderTerminate: () => {
           Animated.timing(panelY, {
             toValue: 0,
-            duration: 200,
+            duration: motion.duration.base,
+            easing: motion.easing.easeOut,
             useNativeDriver: true,
           }).start();
         },
@@ -922,6 +1039,12 @@ function PhotoViewer({
   const handleShare = useCallback(() => {
     const photo = latest.current.photos[latest.current.currentIndex];
     if (photo) latest.current.onShare(photo, latest.current.metaMime ?? undefined);
+  }, []);
+
+  const handleCopy = useCallback(() => {
+    const photo = latest.current.photos[latest.current.currentIndex];
+    if (!photo || photo.mediaType === 'video') return;
+    GalleryNative.copyToClipboard(photo.uri).catch(() => {});
   }, []);
 
   const handleDelete = useCallback(() => {
@@ -1067,7 +1190,7 @@ function PhotoViewer({
   }, [videoMuted, videoPaused, showingMetadata, currentIndex]);
 
   const getStripItemLayout = useCallback(
-    (_: ArrayLike<ViewerPhoto> | null | undefined, idx: number) => ({
+    (_: ArrayLike<ViewerMedia> | null | undefined, idx: number) => ({
       length: STRIP_STEP,
       offset: STRIP_STEP * idx,
       index: idx,
@@ -1076,7 +1199,7 @@ function PhotoViewer({
   );
 
   const renderStripItem = useCallback(
-    ({ item, index: idx }: { item: ViewerPhoto; index: number }) => {
+    ({ item, index: idx }: { item: ViewerMedia; index: number }) => {
       const active = idx === currentIndex;
       const thumb = item.thumbUri || item.uri;
       return (
@@ -1118,12 +1241,12 @@ function PhotoViewer({
         style={[
           StyleSheet.absoluteFillObject,
           styles.backdrop,
-          { opacity: backdropOpacity },
+          { opacity: Animated.multiply(backdropOpacity, enterProgress) },
         ]}
       />
       {/* Photo + chrome ------------------------------------------------- */}
-      <View
-        style={styles.photoArea}
+      <Animated.View
+        style={[styles.photoArea, morphStyle]}
         pointerEvents="box-none"
         {...photoPan.panHandlers}
         {...(Platform.OS === 'web'
@@ -1301,7 +1424,7 @@ function PhotoViewer({
             );
           })}
         </Animated.View>
-      </View>
+      </Animated.View>
 
       {/* Top bar: back (left) */}
       <Animated.View
@@ -1314,7 +1437,7 @@ function PhotoViewer({
         <TouchableOpacity
           style={styles.topButton}
           activeOpacity={0.7}
-          onPress={onClose}
+          onPress={handleClose}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           accessibilityLabel="Back"
           accessibilityRole="button"
@@ -1499,6 +1622,21 @@ function PhotoViewer({
             <IconShare size={20} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
           <TouchableOpacity
+            style={[
+              styles.toolbarButton,
+              currentPhoto.mediaType === 'video' && { opacity: 0.35 },
+            ]}
+            activeOpacity={0.6}
+            disabled={currentPhoto.mediaType === 'video'}
+            onPress={handleCopy}
+            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            accessibilityLabel="Copy to clipboard"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: currentPhoto.mediaType === 'video' }}
+          >
+            <IconCopy size={20} color={colors.textMuted} strokeWidth={1.8} />
+          </TouchableOpacity>
+          <TouchableOpacity
             style={styles.toolbarButton}
             activeOpacity={0.6}
             onPress={handleDelete}
@@ -1510,6 +1648,83 @@ function PhotoViewer({
           </TouchableOpacity>
         </View>
       </Animated.View>
+
+      {motionPlaying && motionVideoUri && Platform.OS === 'android' && NativeGalleryVideoView ? (
+        <View style={StyleSheet.absoluteFillObject} pointerEvents="none">
+          <NativeGalleryVideoView
+            sourceUri={motionVideoUri}
+            muted={false}
+            paused={false}
+            style={StyleSheet.absoluteFillObject}
+          />
+        </View>
+      ) : null}
+
+      {activeBurstItem && activeBurstItem.mediaType !== 'video' ? (
+        <View style={StyleSheet.absoluteFillObject} pointerEvents="none">
+          <Image
+            source={{ uri: activeBurstItem.uri || activeBurstItem.thumbUri }}
+            style={StyleSheet.absoluteFillObject}
+            resizeMode="contain"
+            fadeDuration={0}
+          />
+        </View>
+      ) : null}
+
+      {currentPhoto.burstItems && currentPhoto.burstItems.length > 1 && !showingMetadata ? (
+        <View
+          style={[styles.burstPanelWrap, { bottom: Math.max(insets.bottom, 12) + 84 }]}
+          pointerEvents="box-none"
+        >
+          {burstStripOpen ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.burstStripContent}
+            >
+              {currentPhoto.burstItems.map((bItem, bIdx) => {
+                const isSelected = (activeBurstItem?.id ?? currentPhoto.id) === bItem.id;
+                return (
+                  <TouchableOpacity
+                    key={bItem.id}
+                    style={[styles.burstThumbWrap, isSelected && styles.burstThumbWrapActive]}
+                    activeOpacity={0.8}
+                    onPress={() => setActiveBurstItem(bIdx === 0 ? null : bItem)}
+                  >
+                    <Image
+                      source={{ uri: bItem.thumbUri || bItem.uri }}
+                      style={styles.burstThumbImg}
+                      resizeMode="cover"
+                      fadeDuration={0}
+                    />
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          ) : null}
+          <TouchableOpacity
+            style={styles.burstTogglePill}
+            activeOpacity={0.8}
+            onPress={() => setBurstStripOpen(v => !v)}
+          >
+            <Text style={styles.motionPillText}>
+              {burstStripOpen ? 'Close' : `${currentPhoto.burstItems.length} shots`}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      {motionVideoUri && !showingMetadata ? (
+        <TouchableOpacity
+          style={[styles.motionPill, { bottom: Math.max(insets.bottom, 12) + 84 }]}
+          activeOpacity={0.8}
+          onPress={() => setMotionPlaying(v => !v)}
+          accessibilityRole="button"
+          accessibilityLabel={motionPlaying ? 'Stop motion photo' : 'Play motion photo'}
+        >
+          <Text style={styles.motionPillText}>{motionPlaying ? 'Stop' : 'Motion'}</Text>
+        </TouchableOpacity>
+      ) : null}
 
       {/* Metadata bottom sheet ------------------------------------------- */}
       <Animated.View
@@ -1646,7 +1861,7 @@ function PhotoViewer({
   );
 }
 
-export default PhotoViewer;
+export default MediaViewer;
 
 const styles = StyleSheet.create({
   wrapper: {
@@ -1803,6 +2018,60 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-around',
     paddingHorizontal: 6,
+  },
+  burstPanelWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 26,
+    gap: 8,
+  },
+  burstStripContent: {
+    paddingHorizontal: 16,
+    gap: 6,
+    alignItems: 'center',
+  },
+  burstThumbWrap: {
+    width: 52,
+    height: 52,
+    borderRadius: 10,
+    overflow: 'hidden',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.22)',
+    backgroundColor: colors.surface,
+  },
+  burstThumbWrapActive: {
+    borderColor: colors.accent,
+    borderWidth: 2,
+  },
+  burstThumbImg: {
+    width: '100%',
+    height: '100%',
+  },
+  burstTogglePill: {
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(20,20,22,0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
+  motionPill: {
+    position: 'absolute',
+    alignSelf: 'center',
+    zIndex: 25,
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(20,20,22,0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
+  motionPillText: {
+    color: colors.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
   },
   toolbarButton: {
     flex: 1,

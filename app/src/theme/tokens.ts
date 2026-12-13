@@ -7,20 +7,20 @@
  * Single source of truth for React Native & Vite web.
  * See root colors.md and DESIGN.md for strict governance rules.
  */
-import { Platform } from 'react-native';
+import { Easing, Platform } from 'react-native';
 
 // ============================================================================
-// 1. APPROVED PRIMITIVE WHITELIST (7 Foundational Monochrome + Danger Values)
+// 1. 60-30-10 TINTED NEUTRAL + SINGLE ACCENT PALETTE (~4% cool-blue tint)
 // ============================================================================
 export const primitives = {
-  black: '#000000',      // Pure OLED Jet Black canvas
-  surface: '#0F0F11',    // Elevated card, modal, sheet, input surface
-  muted: '#18181B',      // Inset well, inactive chip, pressed/hover surface
-  border: '#27272A',     // 1px structural hairline border & divider
-  text: '#FAFAFA',       // Primary high-contrast ink & monochrome accent
-  textMuted: '#A1A1AA',  // Secondary / muted ink, timestamps, inactive nav
-  accent: '#FAFAFA',     // Sole monochrome interactive accent
-  danger: '#FF453A',     // Destructive actions & errors
+  black: '#0B0D12',      // 60% Tinted neutral background (never pure #000)
+  surface: '#141821',    // 30% Tinted elevated card, modal, sheet, input surface
+  muted: '#1C212D',      // Tinted inset well, inactive chip, pressed/hover surface
+  border: 'rgba(218, 226, 240, 0.12)', // Tinted neutral border at low opacity
+  text: '#F2F5FA',       // Tinted primary ink (never pure #FFF)
+  textMuted: '#949FB2',  // Tinted secondary / muted ink, timestamps, inactive nav
+  accent: '#4F8FF7',     // 10% Sole accent (ONE action per screen)
+  danger: '#E56B63',     // Muted destructive / error status only
 } as const;
 
 // ============================================================================
@@ -32,10 +32,10 @@ export const colors = {
   surface: primitives.surface,
   surfaceInset: primitives.muted,
   surfaceElevated: primitives.surface,
-  surfaceGlass: 'rgba(15, 15, 17, 0.88)',
-  surfaceGlassHeavy: 'rgba(15, 15, 17, 0.96)',
-  overlayScrim: 'rgba(0, 0, 0, 0.60)',
-  overlaySubtle: 'rgba(255, 255, 255, 0.12)',
+  surfaceGlass: 'rgba(20, 24, 33, 0.88)',
+  surfaceGlassHeavy: 'rgba(20, 24, 33, 0.96)',
+  overlayScrim: 'rgba(11, 13, 18, 0.68)',
+  overlaySubtle: 'rgba(218, 226, 240, 0.10)',
 
   // Text
   textPrimary: primitives.text,
@@ -44,14 +44,14 @@ export const colors = {
 
   // Borders & Dividers
   border: primitives.border,
-  borderStrong: 'rgba(250, 250, 250, 0.24)',
+  borderStrong: 'rgba(218, 226, 240, 0.22)',
 
   // Brand / Interactive / Status
   accent: primitives.accent,
-  accentSubtle: 'rgba(250, 250, 250, 0.12)',
-  accentBorder: 'rgba(250, 250, 250, 0.32)',
+  accentSubtle: 'rgba(79, 143, 247, 0.14)',
+  accentBorder: 'rgba(79, 143, 247, 0.34)',
   danger: primitives.danger,
-  dangerSubtle: 'rgba(255, 69, 58, 0.12)',
+  dangerSubtle: 'rgba(229, 107, 99, 0.14)',
 
   // Contrast Helpers
   onAccent: primitives.black,
@@ -144,15 +144,28 @@ export const interaction = {
     full: 1,
   },
   duration: {
-    fast: 100,
+    fast: 150,
+    normal: 250,
     base: 200,
-    medium: 300,
-    slow: 400,
+    medium: 250,
+    slow: 350,
+    max: 500,
+  },
+  easing: {
+    easeOut: Easing.bezier(0.22, 1, 0.36, 1),
+    easeInOut: Easing.bezier(0.65, 0, 0.35, 1),
+    easeIn: Easing.bezier(0.22, 1, 0.36, 1),
+    easeOutSharp: Easing.bezier(0.22, 1, 0.36, 1),
   },
   focusRing: {
     width: 2,
     color: primitives.accent,
   },
+} as const;
+
+export const motion = {
+  duration: interaction.duration,
+  easing: interaction.easing,
 } as const;
 
 export const webGlass =

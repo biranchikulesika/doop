@@ -37,14 +37,6 @@ const FILE = 'face_index.json';
  */
 export type ImageSnapshot = IndexedImage[];
 
-function snapshot(images: IndexedImage[]): ImageSnapshot {
-  const copy = new Array<IndexedImage | null>(images.length);
-  for (let i = 0; i < images.length; i++) {
-    copy[i] = images[i];
-  }
-  return copy as ImageSnapshot;
-}
-
 export type StoredFace = {
   /** Index within the image, matching insertion order. */
   i: number;
@@ -63,6 +55,7 @@ export type IndexedImage = {
 export type Person = {
   /** Stable anchor: `${imageId}:${faceIndex}`. */
   id: string;
+  entityType?: 'person' | 'pet';
   name: string | null;
   photos: { imageId: number; faceIndex: number; bbox: [number, number, number, number] }[];
 };
@@ -101,7 +94,6 @@ type FaceRef = {
 let cachedImagesRef: IndexedImage[] | null = null;
 let cachedFaceRefs: FaceRef[] = [];
 let cachedClusters: number[][] = [];
-let cachedSnapshot: ImageSnapshot | null = null;
 
 /** Faces attached since the last exact (full average-linkage) re-cluster. */
 let facesSinceExact = 0;
@@ -122,7 +114,6 @@ export function invalidateClusterCache() {
   cachedImagesRef = null;
   cachedFaceRefs = [];
   cachedClusters = [];
-  cachedSnapshot = null;
   facesSinceExact = 0;
   lastExactAt = Date.now();
 }
@@ -236,7 +227,6 @@ export async function loadState(): Promise<Persisted> {
       cachedImagesRef = images;
       cachedFaceRefs = refs;
       cachedClusters = parsed.clusters as number[][];
-      cachedSnapshot = snapshot(images);
       facesSinceExact = 0;
       lastExactAt = Date.now();
     }
@@ -296,7 +286,6 @@ function rebuildClusters(images: IndexedImage[], state: Persisted): void {
     cachedImagesRef = images;
     cachedFaceRefs = [];
     cachedClusters = [];
-    cachedSnapshot = null;
     facesSinceExact = 0;
     lastExactAt = Date.now();
     return;
@@ -305,7 +294,6 @@ function rebuildClusters(images: IndexedImage[], state: Persisted): void {
   cachedImagesRef = images;
   cachedFaceRefs = refs;
   cachedClusters = clusters;
-  cachedSnapshot = snapshot(images);
   dropDeadLabels(refs);
   facesSinceExact = 0;
   lastExactAt = Date.now();
@@ -364,7 +352,6 @@ function attachNewImages(images: IndexedImage[]): void {
   // Keep largest groups first so newly appended faces never push main people down.
   clusters.sort((p, q) => q.length - p.length || p[0] - q[0]);
   cachedImagesRef = images;
-  cachedSnapshot = null;
 }
 
 export function needsExactRecluster(): boolean {
@@ -396,7 +383,6 @@ export async function reclusterExact(state: Persisted): Promise<Persisted> {
     cachedImagesRef = images;
     cachedFaceRefs = refs;
     cachedClusters = clusters;
-    cachedSnapshot = snapshot(images);
     dropDeadLabels(refs);
     facesSinceExact = 0;
     lastExactAt = Date.now();
@@ -863,7 +849,6 @@ export async function forgetImages(state: Persisted, ids: number[]): Promise<Per
     cachedImagesRef = images;
     cachedFaceRefs = newRefs;
     cachedClusters = newClusters;
-    cachedSnapshot = snapshot(images);
   } else {
     invalidateClusterCache();
   }

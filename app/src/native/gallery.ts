@@ -159,6 +159,14 @@ export const GalleryNative = {
 
   sharePhoto: (mimeType: string, uri: string): Promise<void> =>
     required(Gallery, 'Gallery').sharePhoto(mimeType, uri),
+
+  copyToClipboard: (uri: string): Promise<boolean> =>
+    required(Gallery, 'Gallery').copyToClipboard(uri),
+
+  extractMotionPhotoVideo: (
+    id: number,
+  ): Promise<{ isMotionPhoto: boolean; uri?: string }> =>
+    required(Gallery, 'Gallery').extractMotionPhotoVideo(id),
   deletePhoto: (id: number): Promise<boolean> => required(Gallery, 'Gallery').deletePhoto(id),
   getMetadata: (id: number): Promise<Record<string, unknown>> =>
     required(Gallery, 'Gallery').getMetadata(id),
@@ -184,15 +192,12 @@ export const GalleryNative = {
     return Gallery.clusterEmbeddings(toBase64(bytes), n, dim, threshold);
   },
 
-  syncMediaAndMigrate: (): Promise<{
-    migrationStatus: string;
-    imagesImported: number;
-    facesImported: number;
+  syncMedia: (): Promise<{
     totalActive: number;
     inserted: number;
     updated: number;
     deleted: number;
-  }> => required(Gallery, 'Gallery').syncMediaAndMigrate(),
+  }> => required(Gallery, 'Gallery').syncMedia(),
 
   listMediaFromDb: (
     limit: number,

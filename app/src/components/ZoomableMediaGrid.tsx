@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   PanResponder,
@@ -9,7 +9,7 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
-import { colors, radii, spacing, typography } from '../theme/tokens';
+import { colors, motion, radii, spacing, typography } from '../theme/tokens';
 
 export type GridSectionLike = {
   id: string;
@@ -17,10 +17,13 @@ export type GridSectionLike = {
   title?: string;
   timestamp?: number;
   rowHeight?: number;
+  photos?: { id: number }[];
 };
 
 type Props<T extends GridSectionLike> = {
   sections: T[];
+  columns?: number;
+  granularityLabel?: string;
   tileSize: number;
   gap: number;
   gridPinchOpacity: Animated.Value;
@@ -40,12 +43,15 @@ type Props<T extends GridSectionLike> = {
   onMomentumScrollBegin?: () => void;
   onScrollEndDrag?: () => void;
   onMomentumScrollEnd?: () => void;
+  onPinchActiveChange?: (active: boolean) => void;
 };
 
 const keyExtractor = <T extends GridSectionLike>(item: T) => item.id;
 
-export function ZoomablePhotoGrid<T extends GridSectionLike>({
+export function ZoomableMediaGrid<T extends GridSectionLike>({
   sections,
+  columns,
+  granularityLabel: _granularityLabel,
   tileSize,
   gap,
   gridPinchOpacity,
@@ -65,10 +71,48 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
   onMomentumScrollBegin,
   onScrollEndDrag,
   onMomentumScrollEnd,
+  onPinchActiveChange,
 }: Props<T>) {
   const [viewportHeight, setViewportHeight] = useState(0);
   const [isPinchingGrid, setIsPinchingGrid] = useState(false);
-  const pinchGridRef = useRef({ active: false, startDist: 0, wheelCooldown: 0 });
+  const pinchGridRef = useRef({ active: false, startDist: 0, wheelCooldown: 0, stepCooldown: 0 });
+  const pinchScale = useRef(new Animated.Value(1)).current;
+
+  const resetPinchScale = useCallback(() => {
+    Animated.spring(pinchScale, {
+      toValue: 1,
+      friction: 7,
+      tension: 120,
+      useNativeDriver: true,
+    }).start();
+  }, [pinchScale]);
+
+  const triggerStepZoom = useCallback(
+    (delta: -1 | 1) => {
+      const { offsets, headerTimestamps } = layoutRef.current;
+      if (offsets.length > 0 && currentScrollYRef.current > 20) {
+        const adj = Math.max(0, currentScrollYRef.current - contentTopPadding - headerHeight);
+        let lo = 0;
+        let hi = offsets.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (offsets[mid] <= adj) lo = mid;
+          else hi = mid - 1;
+        }
+        const row = sections[lo];
+        pendingAnchorRef.current = {
+          photoId: row?.photos?.[0]?.id,
+          timestamp: headerTimestamps[lo] || row?.timestamp,
+        };
+      } else {
+        pendingAnchorRef.current = null;
+      }
+      onStepZoom(delta);
+      pinchScale.setValue(delta < 0 ? 0.94 : 1.06);
+      resetPinchScale();
+    },
+    [sections, contentTopPadding, headerHeight, onStepZoom, pinchScale, resetPinchScale]
+  );
 
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubberDate, setScrubberDate] = useState('');
@@ -76,6 +120,8 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
   const scrubberY = useRef(new Animated.Value(0)).current;
   const scrubberOpacity = useRef(new Animated.Value(0)).current;
   const isScrubbingRef = useRef(false);
+  const currentScrollYRef = useRef(0);
+  const pendingAnchorRef = useRef<{ photoId?: number; timestamp?: number } | null>(null);
   const currentScrubberYRef = useRef(0);
   const startScrubberYRef = useRef(0);
   const lastScrubberDateRef = useRef('');
@@ -96,7 +142,8 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
         scrubberVisibleRef.current = false;
         Animated.timing(scrubberOpacity, {
           toValue: 0,
-          duration: 240,
+          duration: motion.duration.base,
+          easing: motion.easing.easeIn,
           useNativeDriver: true,
         }).start();
       }
@@ -130,7 +177,7 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
       headerTimestamps[i] = currentTs;
       const len =
         it.type === 'header'
-          ? 48
+          ? (columns && columns >= 8 ? 32 : 48)
           : Math.round((it.rowHeight ?? tileSize) + gap);
       offsets[i] = y;
       lengths[i] = len;
@@ -144,10 +191,49 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
       yearOffsets,
       totalHeight: y + contentTopPadding + headerHeight + contentBottomPadding,
     };
-  }, [sections, tileSize, gap, contentTopPadding, headerHeight, contentBottomPadding]);
+  }, [sections, columns, tileSize, gap, contentTopPadding, headerHeight, contentBottomPadding]);
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
+
+  // Restore scroll position to the anchored photo/date after a zoom-level switch
+  // (mirrors Samsung Gallery's ClusterPositionFinder).
+  useEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    pendingAnchorRef.current = null;
+
+    let targetIndex = -1;
+    if (anchor.photoId !== undefined) {
+      for (let i = 0; i < sections.length; i++) {
+        const ph = sections[i].photos;
+        if (ph && ph.some(p => p.id === anchor.photoId)) {
+          targetIndex = i;
+          break;
+        }
+      }
+    }
+    if (targetIndex < 0 && anchor.timestamp) {
+      let bestDiff = Infinity;
+      for (let i = 0; i < sections.length; i++) {
+        const ts = layout.headerTimestamps[i];
+        if (ts > 0) {
+          const diff = Math.abs(ts - anchor.timestamp);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            targetIndex = i;
+          }
+        }
+      }
+    }
+    if (targetIndex >= 0 && targetIndex < layout.offsets.length) {
+      const targetOffset = Math.max(0, layout.offsets[targetIndex] + contentTopPadding + headerHeight - 8);
+      requestAnimationFrame(() => {
+        listRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
+        currentScrollYRef.current = targetOffset;
+      });
+    }
+  }, [columns, sections, layout, contentTopPadding, headerHeight]);
   const viewportHeightRef = useRef(viewportHeight);
   viewportHeightRef.current = viewportHeight;
   const formatRef = useRef(formatScrubberDate);
@@ -193,6 +279,7 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
     (e: any) => {
       if (isScrubbingRef.current) return;
       const y = e?.nativeEvent?.contentOffset?.y ?? 0;
+      currentScrollYRef.current = y;
       const maxScroll = Math.max(
         1,
         layoutRef.current.totalHeight - viewportHeightRef.current
@@ -297,6 +384,20 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
         const h = e.nativeEvent.layout.height;
         if (h > 0 && h !== viewportHeight) setViewportHeight(h);
       }}
+      onStartShouldSetResponderCapture={e => {
+        if (e.nativeEvent.touches && e.nativeEvent.touches.length >= 2) {
+          onPinchActiveChange?.(true);
+          return true;
+        }
+        return false;
+      }}
+      onMoveShouldSetResponderCapture={e => {
+        if (e.nativeEvent.touches && e.nativeEvent.touches.length >= 2) {
+          onPinchActiveChange?.(true);
+          return true;
+        }
+        return false;
+      }}
       onTouchStart={e => {
         const t = e.nativeEvent.touches;
         if (t && t.length === 2) {
@@ -306,6 +407,7 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
             t[1].pageY - t[0].pageY
           );
           setIsPinchingGrid(true);
+          onPinchActiveChange?.(true);
         }
       }}
       onTouchMove={e => {
@@ -319,24 +421,36 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
           return;
         }
         const ratio = d / pinchGridRef.current.startDist;
-        if (ratio > 1.2) {
-          onStepZoom(-1);
+        const preview = Math.max(0.9, Math.min(1.1, ratio));
+        pinchScale.setValue(preview);
+
+        const now = Date.now();
+        if (now - pinchGridRef.current.stepCooldown < 320) return;
+
+        if (ratio > 1.16) {
+          pinchGridRef.current.stepCooldown = now;
           pinchGridRef.current.startDist = d;
-        } else if (ratio < 0.83) {
-          onStepZoom(1);
+          triggerStepZoom(-1);
+        } else if (ratio < 0.86) {
+          pinchGridRef.current.stepCooldown = now;
           pinchGridRef.current.startDist = d;
+          triggerStepZoom(1);
         }
       }}
       onTouchEnd={e => {
         if ((!e.nativeEvent.touches || e.nativeEvent.touches.length < 2) && pinchGridRef.current.active) {
           pinchGridRef.current.active = false;
           setIsPinchingGrid(false);
+          onPinchActiveChange?.(false);
+          resetPinchScale();
         }
       }}
       onTouchCancel={() => {
         if (pinchGridRef.current.active) {
           pinchGridRef.current.active = false;
           setIsPinchingGrid(false);
+          onPinchActiveChange?.(false);
+          resetPinchScale();
         }
       }}
       {...(Platform.OS === 'web'
@@ -345,15 +459,15 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
               if (!e?.ctrlKey) return;
               e.preventDefault?.();
               const now = Date.now();
-              if (now - pinchGridRef.current.wheelCooldown < 220) return;
+              if (now - pinchGridRef.current.wheelCooldown < 280) return;
               if (Math.abs(e.deltaY) < 4) return;
               pinchGridRef.current.wheelCooldown = now;
-              onStepZoom(e.deltaY < 0 ? -1 : 1);
+              triggerStepZoom(e.deltaY < 0 ? -1 : 1);
             },
           } as any)
         : {})}
     >
-      <Animated.View style={{ flex: 1, opacity: gridPinchOpacity }}>
+      <Animated.View style={{ flex: 1, opacity: gridPinchOpacity, transform: [{ scale: pinchScale }] }}>
         <Animated.FlatList<T>
           ref={listRef}
           data={sections as any}
@@ -426,9 +540,7 @@ export function ZoomablePhotoGrid<T extends GridSectionLike>({
             hitSlop={{ top: 14, bottom: 14, left: 16, right: 12 }}
             {...scrubberPan.panHandlers}
           >
-            <View style={styles.scrubberThumb}>
-              <View style={styles.scrubberThumbBar} />
-            </View>
+            <View style={styles.scrubberThumbBar} />
           </Animated.View>
         </Animated.View>
       )}
@@ -452,18 +564,11 @@ const styles = StyleSheet.create({
     height: 42,
     alignItems: 'flex-end',
     justifyContent: 'center',
-  },
-  scrubberThumb: {
-    width: 20,
-    height: 40,
-    borderRadius: 10,
-    backgroundColor: colors.surfaceGlass,
-    alignItems: 'center',
-    justifyContent: 'center',
+    paddingRight: 4,
   },
   scrubberThumbBar: {
     width: 3,
-    height: 16,
+    height: 20,
     borderRadius: 2,
     backgroundColor: colors.textMuted,
   },

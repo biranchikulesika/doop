@@ -1,11 +1,13 @@
 import React from 'react';
 import {
   ActivityIndicator,
+  Animated,
   StyleSheet,
   TouchableOpacity,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { usePressScale } from '../components/MicroAnimations';
 
 import {
   colors,
@@ -51,38 +53,44 @@ export const Button = React.memo(function Button({
       ? 'primary'
       : 'muted';
 
+  const { pressStyle, onPressIn, onPressOut } = usePressScale();
+
   return (
-    <TouchableOpacity
-      activeOpacity={interaction.opacity.pressed}
-      disabled={isDisabled}
-      onPress={onPress}
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel ?? label}
-      accessibilityState={{ disabled: isDisabled, busy: loading }}
-      style={[
-        styles.base,
-        sizeStyles[size],
-        variantStyles[variant],
-        isDisabled && styles.disabled,
-        webPointer,
-        style,
-      ]}
-    >
-      {loading ? (
-        <ActivityIndicator
-          size="small"
-          color={variant === 'primary' ? colors.onAccent : colors.accent}
-        />
-      ) : (
-        <AppText
-          variant={size === 'sm' ? 'caption' : 'bodyStrong'}
-          tone={textTone}
-          numberOfLines={1}
-        >
-          {label}
-        </AppText>
-      )}
-    </TouchableOpacity>
+    <Animated.View style={pressStyle}>
+      <TouchableOpacity
+        activeOpacity={interaction.opacity.pressed}
+        disabled={isDisabled}
+        onPress={onPress}
+        onPressIn={onPressIn}
+        onPressOut={onPressOut}
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? label}
+        accessibilityState={{ disabled: isDisabled, busy: loading }}
+        style={[
+          styles.base,
+          sizeStyles[size],
+          variantStyles[variant],
+          isDisabled && styles.disabled,
+          webPointer,
+          style,
+        ]}
+      >
+        {loading ? (
+          <ActivityIndicator
+            size="small"
+            color={variant === 'primary' ? colors.onAccent : colors.accent}
+          />
+        ) : (
+          <AppText
+            variant={size === 'sm' ? 'caption' : 'bodyStrong'}
+            tone={textTone}
+            numberOfLines={1}
+          >
+            {label}
+          </AppText>
+        )}
+      </TouchableOpacity>
+    </Animated.View>
   );
 });
 

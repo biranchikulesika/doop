@@ -8,16 +8,9 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.util.JsonReader
-import android.util.JsonToken
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
-import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.UUID
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -197,6 +190,7 @@ class GalleryDb(private val context: Context) :
         CREATE TABLE IF NOT EXISTS persons (
           id            INTEGER PRIMARY KEY AUTOINCREMENT,
           stable_uid    TEXT NOT NULL UNIQUE,
+          entity_type   TEXT NOT NULL DEFAULT 'person',
           name          TEXT,
           cover_face_id INTEGER REFERENCES faces(id) ON DELETE SET NULL,
           is_favorite   INTEGER NOT NULL DEFAULT 0,
@@ -285,11 +279,66 @@ class GalleryDb(private val context: Context) :
         )
         """.trimIndent())
 
+    // Smart tags for scenes, objects, animals, events, and user-defined labels.
+    db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS media_tags (
+          id            INTEGER PRIMARY KEY AUTOINCREMENT,
+          media_id      INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+          source        TEXT NOT NULL,
+          category      TEXT NOT NULL,
+          label         TEXT NOT NULL,
+          score         REAL NOT NULL DEFAULT 1.0,
+          created_at_ms INTEGER NOT NULL,
+          UNIQUE(media_id, source, category, label)
+        )
+        """.trimIndent())
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_tags_lookup ON media_tags(category, label, media_id)")
+
+    // Auto-generated Events, Trips, and Highlights albums.
+    db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS auto_albums (
+          id             INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind           TEXT NOT NULL,
+          title          TEXT NOT NULL,
+          cover_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+          start_ms       INTEGER,
+          end_ms         INTEGER,
+          is_hidden      INTEGER NOT NULL DEFAULT 0,
+          created_at_ms  INTEGER NOT NULL,
+          updated_at_ms  INTEGER NOT NULL
+        )
+        """.trimIndent())
+
+    db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS auto_album_media (
+          album_id   INTEGER NOT NULL REFERENCES auto_albums(id) ON DELETE CASCADE,
+          media_id   INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (album_id, media_id)
+        )
+        """.trimIndent())
+
+    // Clean Up recommendations (blurry, duplicate, old screenshots).
+    db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS cleanup_candidates (
+          media_id      INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+          reason        TEXT NOT NULL,
+          score         REAL NOT NULL DEFAULT 0.0,
+          dismissed     INTEGER NOT NULL DEFAULT 0,
+          created_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (media_id, reason)
+        )
+        """.trimIndent())
+
     seedModels(db)
   }
 
   override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-    // Future schema migrations go here.
+    // Dev-only: no schema migrations. Wipe app data when DB_VERSION changes.
   }
 
   private fun seedModels(db: SQLiteDatabase) {
@@ -515,354 +564,6 @@ class GalleryDb(private val context: Context) :
     } finally {
       db.endTransaction()
     }
-  }
-
-  /* -------------------------------------------------------------------------- */
-  /* Phase 2: Safe Legacy JSON -> SQLite Streaming Migration                    */
-  /* -------------------------------------------------------------------------- */
-
-  data class MigrationResult(
-      val status: String,
-      val imagesImported: Int,
-      val facesImported: Int,
-      val personsImported: Int,
-      val verdictsImported: Int,
-  )
-
-  fun migrateLegacyIndex(filesDir: File): MigrationResult {
-    if (getMeta("migration_status") == "verified") {
-      return MigrationResult("already_verified", 0, 0, 0, 0)
-    }
-    val jsonFile = File(filesDir, "face_index.json")
-    if (!jsonFile.exists() || jsonFile.length() == 0L) {
-      val db = writableDatabase
-      db.beginTransaction()
-      try {
-        setMeta(db, "migration_status", "verified")
-        db.setTransactionSuccessful()
-      } finally {
-        db.endTransaction()
-      }
-      return MigrationResult("no_legacy_file", 0, 0, 0, 0)
-    }
-
-    // 1. Create backups before touching SQLite.
-    val bakFile = File(filesDir, "face_index.json.bak")
-    if (!bakFile.exists()) {
-      jsonFile.copyTo(bakFile, overwrite = true)
-    }
-    val favsFile = File(filesDir, "favorites.json")
-    val favsMap = HashMap<String, Boolean>()
-    if (favsFile.exists()) {
-      try {
-        val obj = JSONObject(favsFile.readText())
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-          val k = keys.next()
-          if (obj.optBoolean(k, false)) favsMap[k] = true
-        }
-      } catch (_: Throwable) {
-      }
-    }
-
-    // Parse legacy JSON via streaming JsonReader to avoid huge intermediate Maps.
-    val labels = HashMap<String, String>()
-    val verdicts = HashMap<String, String>()
-    val clusters = ArrayList<IntArray>()
-    val db = writableDatabase
-    val now = System.currentTimeMillis()
-    var imgCount = 0
-    var faceCount = 0
-    var personCount = 0
-    var verdictCount = 0
-
-    // Keep track of ordered face IDs (SQLite faces.id) to map legacy `clusters` indices.
-    val orderedFaceIds = ArrayList<Long>(2048)
-    val orderedFaceAnchors = ArrayList<String>(2048)
-    val seenFaceIds = HashSet<Long>(2048)
-
-    db.beginTransaction()
-    try {
-      val insertMedia =
-          db.compileStatement(
-              """
-              INSERT OR IGNORE INTO media(volume_name, mediastore_id, media_type, content_uri,
-                                          bucket_name, date_taken_ms, is_deleted, last_seen_gen)
-              VALUES ('external_primary', ?, 'image', ?, ?, ?, 0, 0)
-              """.trimIndent())
-      val insertJobDone =
-          db.compileStatement(
-              """
-              INSERT OR REPLACE INTO analysis_jobs(media_id, task, model_id, model_version, priority,
-                                                   status, attempts, next_retry_ms, last_error,
-                                                   depends_on_task, updated_at_ms)
-              VALUES (?, 'face_detect', ?, ?, 30, 'done', 0, 0, NULL, NULL, ?)
-              """.trimIndent())
-      val insertFace =
-          db.compileStatement(
-              """
-              INSERT OR IGNORE INTO faces(media_id, face_index, bbox_x1, bbox_y1, bbox_x2, bbox_y2,
-                                           landmarks_json, det_score, quality_score, det_model_id,
-                                           det_version, created_at_ms)
-              VALUES (?, ?, ?, ?, ?, ?, '[]', 0.9, ?, ?, ?, ?)
-              """.trimIndent())
-      val insertEmb =
-          db.compileStatement(
-              """
-              INSERT OR REPLACE INTO face_embeddings(face_id, model_id, model_version, dim, dtype,
-                                                     is_normalized, vector_blob)
-              VALUES (?, ?, ?, ?, 'float32', 1, ?)
-              """.trimIndent())
-
-      JsonReader(InputStreamReader(FileInputStream(jsonFile), Charsets.UTF_8)).use { reader ->
-        reader.beginObject()
-        while (reader.hasNext()) {
-          when (reader.nextName()) {
-            "images" -> {
-              reader.beginArray()
-              while (reader.hasNext()) {
-                var msId = -1L
-                var uri = ""
-                var dateTaken = 0L
-                var location: String? = null
-                val imgFaces = ArrayList<Triple<Int, FloatArray, FloatArray>>() // idx, bbox[4], emb[512]
-
-                reader.beginObject()
-                while (reader.hasNext()) {
-                  when (reader.nextName()) {
-                    "id" -> msId = reader.nextLong()
-                    "uri" -> uri = reader.nextString()
-                    "dateTaken" -> dateTaken = if (reader.peek() == JsonToken.NULL) { reader.nextNull(); 0L } else reader.nextLong()
-                    "location" -> location = if (reader.peek() == JsonToken.NULL) { reader.nextNull(); null } else reader.nextString()
-                    "faces" -> {
-                      reader.beginArray()
-                      while (reader.hasNext()) {
-                        var fi = 0
-                        val bbox = FloatArray(4)
-                        val embList = ArrayList<Float>(EMBEDDING_DIM)
-                        reader.beginObject()
-                        while (reader.hasNext()) {
-                          when (reader.nextName()) {
-                            "i" -> fi = reader.nextInt()
-                            "bbox" -> {
-                              reader.beginArray()
-                              var bi = 0
-                              while (reader.hasNext()) {
-                                val v = reader.nextDouble().toFloat()
-                                if (bi < 4) bbox[bi++] = v
-                              }
-                              reader.endArray()
-                            }
-                            "embedding" -> {
-                              reader.beginArray()
-                              while (reader.hasNext()) {
-                                embList.add(reader.nextDouble().toFloat())
-                              }
-                              reader.endArray()
-                            }
-                            else -> reader.skipValue()
-                          }
-                        }
-                        reader.endObject()
-                        if (embList.isNotEmpty()) {
-                          imgFaces.add(Triple(fi, bbox, embList.toFloatArray()))
-                        }
-                      }
-                      reader.endArray()
-                    }
-                    else -> reader.skipValue()
-                  }
-                }
-                reader.endObject()
-
-                if (msId >= 0L) {
-                  insertMedia.clearBindings()
-                  insertMedia.bindLong(1, msId)
-                  insertMedia.bindString(2, uri)
-                  if (location != null) insertMedia.bindString(3, location) else insertMedia.bindNull(3)
-                  insertMedia.bindLong(4, dateTaken)
-                  insertMedia.executeInsert()
-
-                  var mediaRowId = -1L
-                  db.rawQuery(
-                      "SELECT id FROM media WHERE volume_name='external_primary' AND media_type='image' AND mediastore_id=?",
-                      arrayOf(msId.toString())).use { c ->
-                    if (c.moveToFirst()) mediaRowId = c.getLong(0)
-                  }
-                  if (mediaRowId > 0L) {
-                    imgCount++
-                    insertJobDone.clearBindings()
-                    insertJobDone.bindLong(1, mediaRowId)
-                    insertJobDone.bindString(2, DET_MODEL_ID)
-                    insertJobDone.bindString(3, DET_MODEL_VER)
-                    insertJobDone.bindLong(4, now)
-                    insertJobDone.executeInsert()
-
-                    for ((fi, bbox, emb) in imgFaces) {
-                      val q = computeFaceQuality(bbox[0], bbox[1], bbox[2], bbox[3], 0.9f)
-                      insertFace.clearBindings()
-                      insertFace.bindLong(1, mediaRowId)
-                      insertFace.bindLong(2, fi.toLong())
-                      insertFace.bindDouble(3, bbox[0].toDouble())
-                      insertFace.bindDouble(4, bbox[1].toDouble())
-                      insertFace.bindDouble(5, bbox[2].toDouble())
-                      insertFace.bindDouble(6, bbox[3].toDouble())
-                      insertFace.bindDouble(7, q.toDouble())
-                      insertFace.bindString(8, DET_MODEL_ID)
-                      insertFace.bindString(9, DET_MODEL_VER)
-                      insertFace.bindLong(10, now)
-                      insertFace.executeInsert()
-                      var faceId = -1L
-                      db.rawQuery(
-                          "SELECT id FROM faces WHERE media_id=? AND face_index=? AND det_model_id=? AND det_version=?",
-                          arrayOf(mediaRowId.toString(), fi.toString(), DET_MODEL_ID, DET_MODEL_VER)).use { fc ->
-                        if (fc.moveToFirst()) faceId = fc.getLong(0)
-                      }
-                      if (faceId > 0L) {
-                        if (seenFaceIds.add(faceId)) faceCount++
-                        orderedFaceIds.add(faceId)
-                        orderedFaceAnchors.add("$msId:$fi")
-                        insertEmb.clearBindings()
-                        insertEmb.bindLong(1, faceId)
-                        insertEmb.bindString(2, REC_MODEL_ID)
-                        insertEmb.bindString(3, REC_MODEL_VER)
-                        insertEmb.bindLong(4, emb.size.toLong())
-                        insertEmb.bindBlob(5, floatArrayToBlob(emb))
-                        insertEmb.executeInsert()
-                      }
-                    }
-                  }
-                }
-              }
-              reader.endArray()
-            }
-            "labels" -> {
-              reader.beginObject()
-              while (reader.hasNext()) {
-                val k = reader.nextName()
-                val v = if (reader.peek() == JsonToken.NULL) { reader.nextNull(); "" } else reader.nextString()
-                if (v.isNotBlank()) labels[k] = v
-              }
-              reader.endObject()
-            }
-            "verdicts" -> {
-              reader.beginObject()
-              while (reader.hasNext()) {
-                val k = reader.nextName()
-                val v = reader.nextString()
-                verdicts[k] = v
-              }
-              reader.endObject()
-            }
-            "clusters" -> {
-              reader.beginArray()
-              while (reader.hasNext()) {
-                reader.beginArray()
-                val grp = ArrayList<Int>()
-                while (reader.hasNext()) grp.add(reader.nextInt())
-                reader.endArray()
-                if (grp.isNotEmpty()) clusters.add(grp.toIntArray())
-              }
-              reader.endArray()
-            }
-            else -> reader.skipValue()
-          }
-        }
-        reader.endObject()
-      }
-
-      // Reconstruct persons from legacy clusters (if valid) or singleton faces.
-      val insertPerson =
-          db.compileStatement(
-              "INSERT OR IGNORE INTO persons(stable_uid, name, cover_face_id, is_favorite, is_hidden, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 0, ?, ?)")
-      val insertPersonFace =
-          db.compileStatement(
-              "INSERT OR REPLACE INTO person_faces(face_id, person_id, assignment_src, confidence, is_locked, updated_at_ms) VALUES (?, ?, 'auto', 1.0, 0, ?)")
-
-      val assigned = BooleanArray(orderedFaceIds.size)
-      for (c in clusters) {
-        var valid = true
-        for (idx in c) {
-          if (idx < 0 || idx >= orderedFaceIds.size || assigned[idx]) {
-            valid = false
-            break
-          }
-        }
-        if (!valid || c.isEmpty()) continue
-        var anchorIdx = c[0]
-        var pName: String? = null
-        var isFav = 0
-        for (idx in c) {
-          assigned[idx] = true
-          val anc = orderedFaceAnchors[idx]
-          if (pName == null && labels[anc] != null) pName = labels[anc]
-          if (favsMap[anc] == true) isFav = 1
-        }
-        val uid = orderedFaceAnchors[anchorIdx]
-        if (favsMap[uid] == true) isFav = 1
-        insertPerson.clearBindings()
-        insertPerson.bindString(1, uid)
-        if (pName != null) insertPerson.bindString(2, pName) else insertPerson.bindNull(2)
-        insertPerson.bindLong(3, orderedFaceIds[anchorIdx])
-        insertPerson.bindLong(4, isFav.toLong())
-        insertPerson.bindLong(5, now)
-        insertPerson.bindLong(6, now)
-        insertPerson.executeInsert()
-        var pid = -1L
-        db.rawQuery("SELECT id FROM persons WHERE stable_uid=?", arrayOf(uid)).use { pc ->
-          if (pc.moveToFirst()) pid = pc.getLong(0)
-        }
-        if (pid > 0L) {
-          personCount++
-          for (idx in c) {
-            insertPersonFace.clearBindings()
-            insertPersonFace.bindLong(1, orderedFaceIds[idx])
-            insertPersonFace.bindLong(2, pid)
-            insertPersonFace.bindLong(3, now)
-            insertPersonFace.executeInsert()
-          }
-        }
-      }
-
-      // Import verdicts
-      val insertVerdict =
-          db.compileStatement(
-              "INSERT OR REPLACE INTO person_verdicts(person_a_uid, person_b_uid, verdict, updated_at_ms) VALUES (?, ?, ?, ?)")
-      for ((k, v) in verdicts) {
-        val parts = k.split("|")
-        if (parts.size == 2) {
-          val a = if (parts[0] < parts[1]) parts[0] else parts[1]
-          val b = if (parts[0] < parts[1]) parts[1] else parts[0]
-          insertVerdict.clearBindings()
-          insertVerdict.bindString(1, a)
-          insertVerdict.bindString(2, b)
-          insertVerdict.bindString(3, v)
-          insertVerdict.bindLong(4, now)
-          insertVerdict.executeInsert()
-          verdictCount++
-        }
-      }
-
-      // Verify counts
-      var dbFaces = 0
-      db.rawQuery("SELECT COUNT(*) FROM faces", null).use { c -> if (c.moveToFirst()) dbFaces = c.getInt(0) }
-      var dbEmbs = 0
-      db.rawQuery("SELECT COUNT(*) FROM face_embeddings", null).use { c -> if (c.moveToFirst()) dbEmbs = c.getInt(0) }
-      if (dbFaces < faceCount || dbEmbs < faceCount) {
-        throw IllegalStateException("Migration count mismatch: expected $faceCount, got faces=$dbFaces embs=$dbEmbs")
-      }
-
-      setMeta(db, "migration_status", "verified")
-      db.setTransactionSuccessful()
-    } catch (e: Exception) {
-      throw e
-    } finally {
-      db.endTransaction()
-    }
-    // Remove legacy JSON files after verified SQLite migration.
-    try { jsonFile.delete() } catch (_: Throwable) {}
-    try { bakFile.delete() } catch (_: Throwable) {}
-    return MigrationResult("migrated", imgCount, faceCount, personCount, verdictCount)
   }
 
   /* -------------------------------------------------------------------------- */
@@ -1225,7 +926,7 @@ class GalleryDb(private val context: Context) :
         """
         SELECT j.id, j.attempts FROM analysis_jobs j
         JOIN media m ON m.id = j.media_id
-        WHERE m.mediastore_id = ? AND m.media_type = 'image' AND j.task = ?
+        WHERE m.mediastore_id = ? AND m.media_type = 'image' AND m.is_deleted = 0 AND j.task = ?
         """.trimIndent(),
         arrayOf(mediaMsId.toString(), task)).use { c ->
       if (c.moveToFirst()) {

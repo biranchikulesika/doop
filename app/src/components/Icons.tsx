@@ -1,6 +1,6 @@
 import React from 'react';
 import { Platform, View } from 'react-native';
-import Svg, { Path, Circle, Ellipse } from 'react-native-svg';
+import Svg, { Path, Circle, Ellipse, Rect } from 'react-native-svg';
 
 import { colors } from '../theme/tokens';
 
@@ -43,6 +43,7 @@ function toRnSvg(
     if (child.type === 'path') return <Path {...common} />;
     if (child.type === 'circle') return <Circle {...common} />;
     if (child.type === 'ellipse') return <Ellipse {...common} />;
+    if (child.type === 'rect') return <Rect {...common} />;
     return child;
   });
 }
@@ -620,6 +621,62 @@ export const IconVolumeMuted = createSvgIcon(
   (color, size) => (
     <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
       <View style={{ width: size * 0.5, height: 2, backgroundColor: color, transform: [{ rotate: '45deg' }] }} />
+    </View>
+  )
+);
+
+export const IconVideo = createSvgIcon(
+  () => (
+    <>
+      <rect x="2" y="5" width="14" height="14" rx="2.5" />
+      <path d="M16 10l6-3.5v11L16 14" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.65, height: size * 0.5, borderWidth: 1.5, borderColor: color, borderRadius: 3 }} />
+    </View>
+  )
+);
+
+export const IconClock = createSvgIcon(
+  () => (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3.5 2" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.72, height: size * 0.72, borderWidth: 1.5, borderColor: color, borderRadius: size }} />
+    </View>
+  )
+);
+
+export const IconSettings = createSvgIcon(
+  () => (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.65, height: size * 0.65, borderWidth: 1.5, borderColor: color, borderRadius: size }} />
+    </View>
+  )
+);
+
+export const IconCopy = createSvgIcon(
+  () => (
+    <>
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.55, height: size * 0.55, borderWidth: 1.5, borderColor: color, borderRadius: 2 }} />
     </View>
   )
 );

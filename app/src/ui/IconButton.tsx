@@ -1,11 +1,13 @@
 import React from 'react';
 import {
+  Animated,
   StyleSheet,
   TouchableOpacity,
   type Insets,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { usePressScale } from '../components/MicroAnimations';
 
 import {
   colors,
@@ -55,27 +57,33 @@ export const IconButton = React.memo(function IconButton({
   const resolvedTone: IconTone =
     tone ?? (variant === 'accent' ? 'onAccent' : 'primary');
 
+  const { pressStyle, onPressIn, onPressOut } = usePressScale();
+
   return (
-    <TouchableOpacity
-      activeOpacity={interaction.opacity.pressed}
-      disabled={disabled}
-      onPress={onPress}
-      hitSlop={hitSlop}
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      accessibilityState={{ disabled }}
-      style={[
-        styles.base,
-        { width: dim, height: dim, borderRadius: radii.pill },
-        variantStyles[variant],
-        variant === 'glass' && webGlass,
-        disabled && styles.disabled,
-        webPointer,
-        style,
-      ]}
-    >
-      <AppIcon icon={icon} size={iconSize} tone={resolvedTone} />
-    </TouchableOpacity>
+    <Animated.View style={pressStyle}>
+      <TouchableOpacity
+        activeOpacity={interaction.opacity.pressed}
+        disabled={disabled}
+        onPress={onPress}
+        onPressIn={onPressIn}
+        onPressOut={onPressOut}
+        hitSlop={hitSlop}
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        accessibilityState={{ disabled }}
+        style={[
+          styles.base,
+          { width: dim, height: dim, borderRadius: radii.pill },
+          variantStyles[variant],
+          variant === 'glass' && webGlass,
+          disabled && styles.disabled,
+          webPointer,
+          style,
+        ]}
+      >
+        <AppIcon icon={icon} size={iconSize} tone={resolvedTone} />
+      </TouchableOpacity>
+    </Animated.View>
   );
 });
 
