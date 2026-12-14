@@ -1,0 +1,55 @@
+# Reports & local scratch (AGENTS.md)
+reports/
+*.log
+*.tmp
+*.swp
+
+# Ignore all markdown files by default; explicitly allow tracked docs
+*.md
+!AGENTS.md
+!README.md
+!DESIGN.md
+!colors.md
+!FUTURE_PLANS.md
+!app/README.md
+!docs/design/accessibility.md
+!docs/design/copywriting.md
+!docs/design/nested-borders.md
+!docs/design/responsive-design.md
+!docs/design/typography.md
+!docs/design/ui-rules.md
+!docs/design/ux-rules.md
+!docs/ML_ARCHITECTURE_GUIDE.md
+
+# Secrets & environment
+.env
+.env.*
+*.keystore
+*.jks
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Android / Gradle
+.gradle/
+build/
+*.apk
+*.aab
+local.properties
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

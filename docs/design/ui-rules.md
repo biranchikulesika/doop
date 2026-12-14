@@ -60,3 +60,8 @@ Rules:
 - Icons inherit semantic `tone` props (`primary`, `muted`, `accent`, `danger`, `onAccent`, `onLight`) via `AppIcon` / `colors.*`.
 - Default linear stroke width is `1.6` for consistent visual weight.
 - Interactive icon-only controls must always provide `accessibilityLabel`.
+
+## Borderless Cards & Menus Rule
+
+- **No structural borders on cards or menus**: Album cards, person cards, hero avatars, suggestion lists, modal cards, and floating menu popups must use `borderWidth: 0` and rely on surface elevation (`colors.surface`, `colors.surfaceGlassHeavy`) against `colors.bg` (`#010102`) for separation.
+- Borders are reserved strictly for active selection indicators (e.g., `2.5px` accent ring on selected items) and radio/input focus rings.

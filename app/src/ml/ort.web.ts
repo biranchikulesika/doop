@@ -18,3 +18,36 @@ export async function facesIn(
 }
 
 export async function releaseSessions(): Promise<void> {}
+
+export async function detectPets(
+  _rgba: Uint8Array,
+  _width: number,
+  _height: number,
+): Promise<Array<{ bbox: [number, number, number, number]; species: string; score: number }>> {
+  return [];
+}
+
+export async function detectExpression(
+  _rgba: Uint8Array,
+  _width: number,
+  _height: number,
+  _bbox: [number, number, number, number],
+): Promise<{ label: string; confidence: number } | null> {
+  return null;
+}
+
+export async function detectScene(
+  _rgba: Uint8Array,
+  _width: number,
+  _height: number,
+): Promise<{ label: string; confidence: number } | null> {
+  return null;
+}
+
+export async function detectObjects(
+  _rgba: Uint8Array,
+  _width: number,
+  _height: number,
+): Promise<Array<{ label: string; score: number }>> {
+  return [];
+}

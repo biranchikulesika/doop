@@ -35,7 +35,7 @@ per photo); later scans only process photos that are new, so they are quick.
 
 ## Verifying the port
 
-`ml/make_golden.py` regenerates `ml/golden/scrfd_golden.json` from InsightFace:
+`ml/golden/make_golden.py` regenerates `ml/golden/scrfd_golden.json` from InsightFace:
 raw model tensors at each scale, the authoritative detections and keypoints, and
 recognition embeddings. It also embeds the real library's clustering result.
 

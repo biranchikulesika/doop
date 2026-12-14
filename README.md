@@ -1,4 +1,4 @@
-# face-gallery ML pipeline
+# Doop: Face-gallery ML Pipeline
 
 Pretrained models only, nothing is trained. All stages run on CPU via ONNX Runtime
 (`ctx_id=-1`, no CUDA required).
@@ -6,11 +6,11 @@ Pretrained models only, nothing is trained. All stages run on CPU via ONNX Runti
 ## Run everything (this is the normal way)
 
 ```bash
-python ml/pipeline.py                    # photos/ -> output/groups.json
-python ml/pipeline.py --organize         # ...and symlink groups for eyeballing
-python ml/pipeline.py -t 0.55            # stricter merging
-python ml/pipeline.py some/other/folder  # a different folder
-python ml/pipeline.py --rebuild          # ignore the cache, redo all inference
+PYTHONPATH=ml python ml/pipelines/face_pipeline.py                    # photos/ -> output/groups.json
+PYTHONPATH=ml python ml/pipelines/face_pipeline.py --organize         # ...and symlink groups for eyeballing
+PYTHONPATH=ml python ml/pipelines/face_pipeline.py -t 0.55            # stricter merging
+PYTHONPATH=ml python ml/pipelines/face_pipeline.py some/other/folder  # a different folder
+PYTHONPATH=ml python ml/pipelines/face_pipeline.py --rebuild          # ignore the cache, redo all inference
 ```
 
 Detects, embeds and clusters in one pass. Embeddings are cached in
@@ -27,10 +27,10 @@ are reported, never deleted.
 Individual stages are still runnable on their own:
 
 ```bash
-python ml/detect.py      # step 1, annotated images
-python ml/embed.py       # step 2, embeddings.csv
-python ml/cluster.py     # step 3, groups.json
-python ml/test_cache.py  # checks the incremental cache
+PYTHONPATH=ml python ml/tasks/face_detect.py   # step 1, annotated images
+PYTHONPATH=ml python ml/tasks/face_embed.py    # step 2, embeddings.csv
+PYTHONPATH=ml python ml/core/similarity.py     # step 3, groups.json
+PYTHONPATH=ml python ml/tests/test_cache.py    # checks the incremental cache
 ```
 
 Shared model package, **InsightFace `buffalo_sc`**:
@@ -47,10 +47,10 @@ what you actually have.)
 ## Step 1 — detection
 
 ```bash
-python ml/detect.py                          # defaults to photos/sample_group.jpg
-python ml/detect.py photos/my_photo.jpg      # any image you supply
-python ml/detect.py photos/my_photo.jpg -o output/mine.jpg
-python ml/detect.py photos/my_photo.jpg -t 0.6   # stricter confidence threshold
+PYTHONPATH=ml python ml/tasks/face_detect.py                          # defaults to photos/sample_group.jpg
+PYTHONPATH=ml python ml/tasks/face_detect.py photos/my_photo.jpg      # any image you supply
+PYTHONPATH=ml python ml/tasks/face_detect.py photos/my_photo.jpg -o output/mine.jpg
+PYTHONPATH=ml python ml/tasks/face_detect.py photos/my_photo.jpg -t 0.6   # stricter confidence threshold
 ```
 
 Output goes to `output/<input-name>_detected.jpg` unless you pass `-o`.
@@ -58,9 +58,9 @@ Output goes to `output/<input-name>_detected.jpg` unless you pass `-o`.
 ## Step 2 — embeddings
 
 ```bash
-python ml/embed.py                                  # every image in photos/
-python ml/embed.py photos/my_photo.jpg              # one file
-python ml/embed.py photos/other_folder -o output/x.csv
+PYTHONPATH=ml python ml/tasks/face_embed.py                                  # every image in photos/
+PYTHONPATH=ml python ml/tasks/face_embed.py photos/my_photo.jpg              # one file
+PYTHONPATH=ml python ml/tasks/face_embed.py photos/other_folder -o output/x.csv
 ```
 
 Writes `output/embeddings.csv`, one row per detected face:

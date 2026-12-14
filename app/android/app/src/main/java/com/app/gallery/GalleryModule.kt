@@ -1,5 +1,6 @@
 package com.app.gallery
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentUris
@@ -12,6 +13,7 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.MediaMetadataRetriever
 import android.location.Geocoder
 import android.net.Uri
 import android.os.BatteryManager
@@ -24,12 +26,17 @@ import org.json.JSONObject
 import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.BaseActivityEventListener
 import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -623,10 +630,17 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
    * Small JSON blob persistence in the app's private files dir. Kept here so the
    * app needs no AsyncStorage dependency just to remember people's names.
    */
+  private fun safeAppFile(name: String): java.io.File {
+    val base = ctx.filesDir.canonicalFile
+    val target = java.io.File(base, name).canonicalFile
+    require(target.path.startsWith(base.path + java.io.File.separator)) { "Invalid file path" }
+    return target
+  }
+
   @ReactMethod
   fun readText(name: String, promise: Promise) {
     try {
-      val f = java.io.File(ctx.filesDir, name)
+      val f = safeAppFile(name)
       promise.resolve(if (f.exists()) f.readText() else null)
     } catch (e: Exception) {
       promise.reject("read_failed", e)
@@ -636,8 +650,8 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
   @ReactMethod
   fun writeText(name: String, text: String, promise: Promise) {
     try {
-      val f = java.io.File(ctx.filesDir, name)
-      val tmp = java.io.File(ctx.filesDir, "$name.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
+      val f = safeAppFile(name)
+      val tmp = java.io.File(f.parentFile, "${f.name}.${System.currentTimeMillis()}.${System.nanoTime()}.tmp")
       tmp.writeText(text)
       if (!tmp.renameTo(f)) {
         tmp.copyTo(f, overwrite = true)
@@ -835,7 +849,32 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
           // panel. gpsAddress is optional in JS — resolving without it is fine.
           val geo = geocodeExecutor.submit<String?> { reverseGeocode(lat, lon) }
           try {
-            geo.get(2, TimeUnit.SECONDS)?.let { map.putString("gpsAddress", it) }
+            geo.get(2, TimeUnit.SECONDS)?.let { addr ->
+              map.putString("gpsAddress", addr)
+              ioPool.execute {
+                try {
+                  val db = GalleryDb.get(reactApplicationContext).writableDatabase
+                  var mid = -1L
+                  db.rawQuery("SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1", arrayOf(id.toLong().toString())).use { mc ->
+                    if (mc.moveToFirst()) mid = mc.getLong(0)
+                  }
+                  if (mid >= 0L) {
+                    db.execSQL(
+                        """
+                        INSERT INTO media_metadata(media_id, latitude, longitude, location_label, updated_at_ms)
+                        VALUES(?, ?, ?, ?, ?)
+                        ON CONFLICT(media_id) DO UPDATE SET
+                          latitude = excluded.latitude,
+                          longitude = excluded.longitude,
+                          location_label = excluded.location_label,
+                          updated_at_ms = excluded.updated_at_ms
+                        """.trimIndent(),
+                        arrayOf<Any>(mid, lat, lon, addr, System.currentTimeMillis())
+                    )
+                  }
+                } catch (_: Exception) {}
+              }
+            }
           } catch (_: TimeoutException) {
             geo.cancel(false)
           } catch (_: Exception) {
@@ -1367,15 +1406,15 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         val arr = Arguments.createArray()
         db.rawQuery(
             """
-            SELECT m.mediastore_id, m.content_uri, m.date_taken_ms, m.bucket_name
+            SELECT m.mediastore_id, m.content_uri, m.date_taken_ms, m.bucket_name, m.media_type
             FROM analysis_jobs j
             JOIN media m ON m.id = j.media_id
             WHERE j.task = 'face_detect'
               AND j.status = 'pending'
               AND j.next_retry_ms <= ?
               AND m.is_deleted = 0
-              AND m.media_type = 'image'
-            ORDER BY j.priority ASC, m.date_taken_ms DESC, j.id ASC
+              AND m.media_type IN ('image', 'video')
+            ORDER BY CASE WHEN m.media_type = 'image' THEN 0 ELSE 1 END, j.priority ASC, m.date_taken_ms DESC, j.id ASC
             LIMIT ?
             """.trimIndent(),
             arrayOf(now.toString(), limit.coerceIn(1, 1000).toString())).use { c ->
@@ -1385,6 +1424,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
             m.putString("uri", c.getString(1))
             m.putDouble("dateTaken", c.getLong(2).toDouble())
             if (!c.isNull(3)) m.putString("location", c.getString(3))
+            m.putString("mediaType", c.getString(4) ?: "image")
             arr.pushMap(m)
           }
         }
@@ -1411,7 +1451,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
 
         var mediaId = -1L
         db.rawQuery(
-            "SELECT id FROM media WHERE mediastore_id = ? AND media_type = 'image' AND is_deleted = 0 LIMIT 1",
+            "SELECT id FROM media WHERE mediastore_id = ? AND media_type IN ('image', 'video') AND is_deleted = 0 LIMIT 1",
             arrayOf(msId.toString())).use { c ->
           if (c.moveToFirst()) mediaId = c.getLong(0)
         }
@@ -1650,6 +1690,595 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       promise.resolve(res)
     } catch (e: Exception) {
       promise.reject("health_failed", e.message, e)
+    }
+  }
+
+  private var pendingTrashPromise: Promise? = null
+  private val trashReqCode = 9401
+
+  private val trashActivityListener = object : BaseActivityEventListener() {
+    override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+      if (requestCode == trashReqCode) {
+        val p = pendingTrashPromise
+        pendingTrashPromise = null
+        p?.resolve(resultCode == Activity.RESULT_OK)
+      }
+    }
+  }
+
+  private val ioPool: ExecutorService = Executors.newFixedThreadPool(2)
+
+  init {
+    reactApplicationContext.addActivityEventListener(trashActivityListener)
+  }
+
+  @ReactMethod
+  fun saveObservationDb(
+      mediastoreId: Double,
+      obsType: String,
+      modelId: String,
+      label: String,
+      confidence: Double,
+      promise: Promise
+  ) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        var mediaId: Long = -1L
+        db.rawQuery(
+            "SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1",
+            arrayOf(mediastoreId.toLong().toString())
+        ).use { c ->
+          if (c.moveToFirst()) mediaId = c.getLong(0)
+        }
+        if (mediaId < 0L) {
+          promise.resolve(false)
+          return@execute
+        }
+        db.beginTransaction()
+        try {
+          db.delete(
+              "observations",
+              "media_id = ? AND obs_type = ? AND label = ?",
+              arrayOf(mediaId.toString(), obsType, label)
+          )
+          db.execSQL(
+              """
+              INSERT INTO observations(media_id, obs_type, model_id, model_version, label, confidence, payload_json, created_at_ms)
+              VALUES(?, ?, ?, 'v1', ?, ?, NULL, ?)
+              """.trimIndent(),
+              arrayOf<Any>(mediaId, obsType, modelId, label, confidence, System.currentTimeMillis())
+          )
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("save_obs_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun searchObservationsDb(query: String, promise: Promise) {
+    try {
+      val q = query.trim().lowercase(Locale.ROOT)
+      if (q.isEmpty()) {
+        promise.resolve(Arguments.createArray())
+        return
+      }
+      val escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+      val like = "%$escaped%"
+      val db = GalleryDb.get(reactApplicationContext).readableDatabase
+      val arr = Arguments.createArray()
+      db.rawQuery(
+          """
+          SELECT DISTINCT m.mediastore_id
+          FROM observations o
+          JOIN media m ON m.id = o.media_id
+          WHERE o.obs_type IN ('ocr_block', 'scene', 'doc_type', 'expression', 'outfit', 'pet', 'object')
+            AND m.is_deleted = 0
+            AND LOWER(o.label) LIKE ? ESCAPE '\'
+          UNION
+          SELECT DISTINCT m.mediastore_id
+          FROM media_metadata mm
+          JOIN media m ON m.id = mm.media_id
+          WHERE m.is_deleted = 0
+            AND LOWER(COALESCE(mm.location_label, '') || ' ' || COALESCE(mm.device_model, '') || ' ' || COALESCE(mm.lens_info, '') || ' ' || COALESCE(mm.relative_path, '')) LIKE ? ESCAPE '\'
+          UNION
+          SELECT DISTINCT m.mediastore_id
+          FROM media m
+          WHERE m.is_deleted = 0
+            AND LOWER(COALESCE(m.bucket_name, '') || ' ' || COALESCE(m.content_uri, '')) LIKE ? ESCAPE '\'
+          LIMIT 250
+          """.trimIndent(),
+          arrayOf(like, like, like)
+      ).use { c ->
+        while (c.moveToNext()) {
+          arr.pushDouble(c.getLong(0).toDouble())
+        }
+      }
+      promise.resolve(arr)
+    } catch (e: Exception) {
+      promise.reject("search_obs_failed", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun computeDHashDb(mediastoreId: Double, promise: Promise) {
+    ioPool.execute {
+      var raw: Bitmap? = null
+      var scaled: Bitmap? = null
+      try {
+        val msId = mediastoreId.toLong()
+        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, msId)
+        reactApplicationContext.contentResolver.openInputStream(uri)?.use { stream ->
+          val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+          raw = BitmapFactory.decodeStream(stream, null, opts)
+        }
+        val r = raw ?: run {
+          promise.resolve("")
+          return@execute
+        }
+        scaled = Bitmap.createScaledBitmap(r, 9, 8, true)
+        var hash = 0L
+        var bit = 0
+        for (y in 0 until 8) {
+          for (x in 0 until 8) {
+            val p1 = scaled!!.getPixel(x, y)
+            val p2 = scaled!!.getPixel(x + 1, y)
+            val l1 = (((p1 shr 16) and 0xff) * 299 + ((p1 shr 8) and 0xff) * 587 + (p1 and 0xff) * 114)
+            val l2 = (((p2 shr 16) and 0xff) * 299 + ((p2 shr 8) and 0xff) * 587 + (p2 and 0xff) * 114)
+            if (l1 > l2) hash = hash or (1L shl bit)
+            bit++
+          }
+        }
+        val hex = hash.toULong().toString(16).padStart(16, '0')
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        var mediaId: Long = -1L
+        db.rawQuery(
+            "SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1",
+            arrayOf(msId.toString())
+        ).use { c ->
+          if (c.moveToFirst()) mediaId = c.getLong(0)
+        }
+        if (mediaId >= 0L) {
+          db.beginTransaction()
+          try {
+            db.delete("observations", "media_id = ? AND obs_type = 'dhash'", arrayOf(mediaId.toString()))
+            db.execSQL(
+                """
+                INSERT INTO observations(media_id, obs_type, model_id, model_version, label, confidence, payload_json, created_at_ms)
+                VALUES(?, 'dhash', 'dhash_v1', 'v1', ?, 1.0, NULL, ?)
+                """.trimIndent(),
+                arrayOf<Any>(mediaId, hex, System.currentTimeMillis())
+            )
+            db.setTransactionSuccessful()
+          } finally {
+            db.endTransaction()
+          }
+        }
+        promise.resolve(hex)
+      } catch (e: Exception) {
+        promise.reject("dhash_failed", e.message, e)
+      } finally {
+        if (scaled != null && scaled !== raw && !scaled!!.isRecycled) scaled!!.recycle()
+        if (raw != null && !raw!!.isRecycled) raw!!.recycle()
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getDuplicateGroupsDb(promise: Promise) {
+    try {
+      val db = GalleryDb.get(reactApplicationContext).readableDatabase
+      val groups = Arguments.createArray()
+      db.rawQuery(
+          """
+          SELECT o.label, GROUP_CONCAT(m.mediastore_id)
+          FROM observations o
+          JOIN media m ON m.id = o.media_id
+          WHERE o.obs_type = 'dhash' AND m.is_deleted = 0
+          GROUP BY o.label
+          HAVING COUNT(DISTINCT m.id) >= 2
+          ORDER BY COUNT(DISTINCT m.id) DESC
+          LIMIT 50
+          """.trimIndent(),
+          emptyArray()
+      ).use { c ->
+        while (c.moveToNext()) {
+          val g = Arguments.createMap()
+          g.putString("dhash", c.getString(0))
+          val ids = Arguments.createArray()
+          (c.getString(1) ?: "").split(",").forEach { s ->
+            s.trim().toLongOrNull()?.let { ids.pushDouble(it.toDouble()) }
+          }
+          g.putArray("mediaIds", ids)
+          groups.pushMap(g)
+        }
+      }
+      promise.resolve(groups)
+    } catch (e: Exception) {
+      promise.reject("dup_groups_failed", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun buildEventCollectionsDb(promise: Promise) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        val rows = ArrayList<Pair<Long, Long>>()
+        db.rawQuery(
+            "SELECT id, date_taken_ms FROM media WHERE is_deleted = 0 AND date_taken_ms > 0 ORDER BY date_taken_ms ASC",
+            emptyArray()
+        ).use { c ->
+          while (c.moveToNext()) {
+            rows.add(c.getLong(0) to c.getLong(1))
+          }
+        }
+        val gapMs = 6L * 3600L * 1000L
+        val clusters = ArrayList<ArrayList<Pair<Long, Long>>>()
+        var cur = ArrayList<Pair<Long, Long>>()
+        for (r in rows) {
+          if (cur.isNotEmpty() && (r.second - cur.last().second) > gapMs) {
+            if (cur.size >= 4) clusters.add(cur)
+            cur = ArrayList()
+          }
+          cur.add(r)
+        }
+        if (cur.size >= 4) clusters.add(cur)
+
+        val fmt = SimpleDateFormat("MMM d, yyyy", Locale.US)
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+          db.execSQL("DELETE FROM collection_items WHERE collection_id IN (SELECT id FROM collections WHERE collection_type = 'event')")
+          db.execSQL("DELETE FROM collections WHERE collection_type = 'event'")
+          for (cl in clusters.takeLast(20).reversed()) {
+            val startMs = cl.first().second
+            val endMs = cl.last().second
+            val title = fmt.format(java.util.Date(startMs))
+            db.execSQL(
+                """
+                INSERT INTO collections(collection_type, title, start_ms, end_ms, cover_media_id, created_at_ms, updated_at_ms)
+                VALUES('event', ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(title, startMs, endMs, cl.first().first, now, now)
+            )
+            var colId = -1L
+            db.rawQuery("SELECT last_insert_rowid()", emptyArray()).use { lc ->
+              if (lc.moveToFirst()) colId = lc.getLong(0)
+            }
+            if (colId >= 0L) {
+              for ((idx, item) in cl.withIndex()) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO collection_items(collection_id, media_id, sort_order) VALUES(?, ?, ?)",
+                    arrayOf<Any>(colId, item.first, idx)
+                )
+              }
+            }
+          }
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(clusters.size)
+      } catch (e: Exception) {
+        promise.reject("build_events_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getCollectionsDb(promise: Promise) {
+    try {
+      val db = GalleryDb.get(reactApplicationContext).readableDatabase
+      val arr = Arguments.createArray()
+      db.rawQuery(
+          """
+          SELECT c.id, c.title, c.start_ms, c.end_ms, GROUP_CONCAT(m.mediastore_id)
+          FROM collections c
+          JOIN collection_items ci ON ci.collection_id = c.id
+          JOIN media m ON m.id = ci.media_id
+          WHERE c.collection_type = 'event' AND m.is_deleted = 0
+          GROUP BY c.id
+          ORDER BY c.start_ms DESC
+          LIMIT 20
+          """.trimIndent(),
+          emptyArray()
+      ).use { c ->
+        while (c.moveToNext()) {
+          val obj = Arguments.createMap()
+          obj.putDouble("id", c.getLong(0).toDouble())
+          obj.putString("title", c.getString(1) ?: "Memory")
+          obj.putDouble("startMs", c.getLong(2).toDouble())
+          obj.putDouble("endMs", c.getLong(3).toDouble())
+          val ids = Arguments.createArray()
+          (c.getString(4) ?: "").split(",").forEach { s ->
+            s.trim().toLongOrNull()?.let { ids.pushDouble(it.toDouble()) }
+          }
+          obj.putArray("mediaIds", ids)
+          arr.pushMap(obj)
+        }
+      }
+      promise.resolve(arr)
+    } catch (e: Exception) {
+      promise.reject("get_collections_failed", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun extractTextFromMedia(mediastoreId: Double, promise: Promise) {
+    ioPool.execute {
+      var bmp: Bitmap? = null
+      try {
+        val msId = mediastoreId.toLong()
+        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, msId)
+        reactApplicationContext.contentResolver.openInputStream(uri)?.use { stream ->
+          val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+          bmp = BitmapFactory.decodeStream(stream, null, opts)
+        }
+        val bitmap = bmp
+        if (bitmap == null) {
+          promise.resolve("")
+          return@execute
+        }
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        val image = InputImage.fromBitmap(bitmap, 0)
+        recognizer.process(image)
+            .addOnSuccessListener { visionText ->
+              val text = visionText.text.trim()
+              if (text.isNotEmpty()) {
+                ioPool.execute {
+                  try {
+                    val db = GalleryDb.get(reactApplicationContext).writableDatabase
+                    var mediaId: Long = -1L
+                    db.rawQuery(
+                        "SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1",
+                        arrayOf(msId.toString())
+                    ).use { c ->
+                      if (c.moveToFirst()) mediaId = c.getLong(0)
+                    }
+                    if (mediaId >= 0L) {
+                      db.beginTransaction()
+                      try {
+                        db.delete("observations", "media_id = ? AND obs_type = 'ocr_block'", arrayOf(mediaId.toString()))
+                        db.execSQL(
+                            """
+                            INSERT INTO observations(media_id, obs_type, model_id, model_version, label, confidence, payload_json, created_at_ms)
+                            VALUES(?, 'ocr_block', 'mlkit_ocr', 'v1', ?, 1.0, NULL, ?)
+                            """.trimIndent(),
+                            arrayOf<Any>(mediaId, text, System.currentTimeMillis())
+                        )
+                        db.setTransactionSuccessful()
+                      } finally {
+                        db.endTransaction()
+                      }
+                    }
+                  } catch (_: Exception) {}
+                }
+              }
+              if (!bitmap.isRecycled) bitmap.recycle()
+              promise.resolve(text)
+            }
+            .addOnFailureListener { e ->
+              if (!bitmap.isRecycled) bitmap.recycle()
+              promise.reject("ocr_failed", e.message, e)
+            }
+      } catch (e: Exception) {
+        if (bmp != null && !bmp!!.isRecycled) bmp!!.recycle()
+        promise.reject("ocr_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun searchOcrDb(query: String, promise: Promise) {
+    try {
+      val q = query.trim().lowercase(Locale.ROOT)
+      if (q.isEmpty()) {
+        promise.resolve(Arguments.createArray())
+        return
+      }
+      val db = GalleryDb.get(reactApplicationContext).readableDatabase
+      val arr = Arguments.createArray()
+      db.rawQuery(
+          """
+          SELECT DISTINCT m.mediastore_id
+          FROM observations o
+          JOIN media m ON m.id = o.media_id
+          WHERE o.obs_type = 'ocr_block' AND m.is_deleted = 0 AND LOWER(o.label) LIKE ?
+          LIMIT 200
+          """.trimIndent(),
+          arrayOf("%$q%")
+      ).use { c ->
+        while (c.moveToNext()) {
+          arr.pushDouble(c.getLong(0).toDouble())
+        }
+      }
+      promise.resolve(arr)
+    } catch (e: Exception) {
+      promise.reject("search_ocr_failed", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun savePetObservationsDb(mediastoreId: Double, detectionsJson: String, promise: Promise) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        var mediaId: Long = -1L
+        db.rawQuery(
+            "SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1",
+            arrayOf(mediastoreId.toLong().toString())
+        ).use { c ->
+          if (c.moveToFirst()) mediaId = c.getLong(0)
+        }
+        if (mediaId < 0L) {
+          promise.resolve(false)
+          return@execute
+        }
+        val arr = JSONArray(detectionsJson)
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+          db.delete("observations", "media_id = ? AND obs_type = 'pet'", arrayOf(mediaId.toString()))
+          for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val species = obj.optString("species", "pet")
+            val score = obj.optDouble("score", 0.0)
+            db.execSQL(
+                """
+                INSERT INTO observations(media_id, obs_type, model_id, model_version, label, confidence, payload_json, created_at_ms)
+                VALUES(?, 'pet', 'pet_det_v1', 'v1', ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(mediaId, species, score, obj.toString(), now)
+            )
+          }
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("save_pets_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getPetsFromDb(promise: Promise) {
+    try {
+      val db = GalleryDb.get(reactApplicationContext).readableDatabase
+      val arr = Arguments.createArray()
+      db.rawQuery(
+          """
+          SELECT o.id, m.mediastore_id, o.label, o.confidence, o.payload_json
+          FROM observations o
+          JOIN media m ON m.id = o.media_id
+          WHERE o.obs_type = 'pet' AND m.is_deleted = 0
+          ORDER BY o.confidence DESC
+          """.trimIndent(),
+          emptyArray()
+      ).use { c ->
+        while (c.moveToNext()) {
+          val item = Arguments.createMap()
+          item.putDouble("id", c.getLong(0).toDouble())
+          item.putDouble("imageId", c.getLong(1).toDouble())
+          item.putString("species", c.getString(2) ?: "pet")
+          item.putDouble("score", c.getDouble(3))
+          if (!c.isNull(4)) item.putString("payloadJson", c.getString(4))
+          arr.pushMap(item)
+        }
+      }
+      promise.resolve(arr)
+    } catch (e: Exception) {
+      promise.reject("get_pets_failed", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun extractVideoFrames(
+      id: Double,
+      fps: Double,
+      maxFrames: Int,
+      maxDim: Int,
+      promise: Promise
+  ) {
+    ioPool.execute {
+      val retriever = MediaMetadataRetriever()
+      try {
+        val uri = ContentUris.withAppendedId(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            id.toLong()
+        )
+        retriever.setDataSource(reactApplicationContext, uri)
+        val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+        val durationMs = durStr?.toLongOrNull() ?: 0L
+        if (durationMs <= 0L) {
+          promise.resolve(Arguments.createArray())
+          return@execute
+        }
+        val stepMs = (1000.0 / fps.coerceAtLeast(0.1)).toLong().coerceAtLeast(250L)
+        val limit = maxFrames.coerceIn(1, 180)
+        val out = Arguments.createArray()
+        var tMs = 0L
+        var count = 0
+        while (tMs < durationMs && count < limit) {
+          val raw = retriever.getFrameAtTime(tMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+          if (raw != null) {
+            var scaled: Bitmap? = null
+            try {
+              val w = raw.width
+              val h = raw.height
+              val maxEdge = maxOf(w, h)
+              val bmp = if (maxEdge > maxDim && maxDim > 0) {
+                val scale = maxDim.toFloat() / maxEdge.toFloat()
+                val nw = (w * scale).toInt().coerceAtLeast(1)
+                val nh = (h * scale).toInt().coerceAtLeast(1)
+                scaled = Bitmap.createScaledBitmap(raw, nw, nh, true)
+                scaled
+              } else {
+                raw
+              }
+              val bw = bmp.width
+              val bh = bmp.height
+              val buf = ByteBuffer.allocate(bw * bh * 4)
+              bmp.copyPixelsToBuffer(buf)
+              val item = Arguments.createMap()
+              item.putDouble("timestampMs", tMs.toDouble())
+              item.putInt("width", bw)
+              item.putInt("height", bh)
+              item.putString("rgbaBase64", Base64.encodeToString(buf.array(), Base64.NO_WRAP))
+              out.pushMap(item)
+              count++
+            } finally {
+              if (scaled != null && scaled !== raw && !scaled.isRecycled) scaled.recycle()
+              if (!raw.isRecycled) raw.recycle()
+            }
+          }
+          tMs += stepMs
+        }
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("video_extract_failed", e.message, e)
+      } finally {
+        try {
+          retriever.release()
+        } catch (_: Exception) {}
+      }
+    }
+  }
+
+  @ReactMethod
+  fun trashMedia(ids: ReadableArray, isTrashed: Boolean, promise: Promise) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+      promise.resolve(true)
+      return
+    }
+    val activity = reactApplicationContext.currentActivity
+    if (activity == null) {
+      promise.reject("no_activity", "No foreground activity for trash request")
+      return
+    }
+    val uris = ArrayList<Uri>()
+    for (i in 0 until ids.size()) {
+      val id = ids.getDouble(i).toLong()
+      uris.add(ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id))
+    }
+    if (uris.isEmpty()) {
+      promise.resolve(true)
+      return
+    }
+    try {
+      pendingTrashPromise = promise
+      val pi = MediaStore.createTrashRequest(reactApplicationContext.contentResolver, uris, isTrashed)
+      activity.startIntentSenderForResult(pi.intentSender, trashReqCode, null, 0, 0, 0)
+    } catch (e: Exception) {
+      pendingTrashPromise = null
+      promise.reject("trash_failed", e.message, e)
     }
   }
 }

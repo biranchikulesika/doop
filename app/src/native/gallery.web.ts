@@ -177,7 +177,7 @@ export const GalleryNative = {
       if (name === "face_index.json") {
         const vec = (weights: Record<number, number>) => {
           const v = new Array(512).fill(0);
-          for (const [idx, val] of Object.entries(weights)) v[Number(idx)] = val;
+          for (const [idx, w] of Object.entries(weights)) v[Number(idx)] = w;
           return v;
         };
         const initial = {
@@ -334,4 +334,16 @@ export const GalleryNative = {
   setPersonNameDb: async () => true,
   resolvePersonMatchDb: async () => true,
   getDeviceHealth: async () => ({ thermalStatus: 0, batteryPct: 100, isCharging: true }),
+  trashMedia: async (_ids: number[], _isTrashed: boolean) => true,
+  extractVideoFrames: async (_id: number, _fps?: number, _maxFrames?: number, _maxDim?: number) => [],
+  getPetsFromDb: async () => [],
+  savePetObservationsDb: async (_id: number, _detectionsJson: string) => true,
+  extractTextFromMedia: async (_id: number) => '',
+  searchOcrDb: async (_query: string) => [],
+  saveObservationDb: async () => true,
+  searchObservationsDb: async (_query: string) => [],
+  computeDHashDb: async (_id: number) => '',
+  getDuplicateGroupsDb: async () => [],
+  buildEventCollectionsDb: async () => 0,
+  getCollectionsDb: async () => [],
 };

@@ -48,8 +48,7 @@ const NativeGalleryVideoView: React.ComponentType<{
   style?: any;
 }> | null =
   Platform.OS === 'android'
-    ? // eslint-disable-next-line @typescript-eslint/no-var-requires
-      require('react-native').requireNativeComponent('GalleryVideoView')
+    ? require('react-native').requireNativeComponent('GalleryVideoView')
     : null;
 
 export type ViewerMedia = {
@@ -157,12 +156,10 @@ const numVal = (v: unknown): number | null =>
 const strVal = (v: unknown): string | null =>
   typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
 
-// ---------------------------------------------------------------------------
 // Small OpenStreetMap tile mosaic used as the location preview. Tiles are
 // public OSM tiles; attribution is rendered over the map. If the device is
 // offline the tiles fail to load and the map hides itself, leaving the
 // (possibly also missing) address.
-// ---------------------------------------------------------------------------
 const MAP_ZOOM = 15;
 const TILE_SIZE = 256;
 
@@ -266,7 +263,6 @@ function MapPreview({
   );
 }
 
-// ---------------------------------------------------------------------------
 
 function MediaViewer({
   photos,
@@ -509,7 +505,6 @@ function MediaViewer({
   const imageFitRef = useRef(imageFit);
   imageFitRef.current = imageFit;
 
-  // ---- Metadata ------------------------------------------------------------
   useEffect(() => {
     const photo = photos[currentIndex];
     if (!photo) {
@@ -547,7 +542,6 @@ function MediaViewer({
     }
   }, [photos.length, currentIndex]);
 
-  // ---- Zoom / pan helpers --------------------------------------------------
   const clampOffsets = useCallback((s: number) => {
     const fit = imageFitRef.current;
     const maxX = Math.max(0, (fit.w * s - SCREEN_WIDTH) / 2);
@@ -664,12 +658,12 @@ function MediaViewer({
       } else if (e.key === 'ArrowLeft') {
         goTo(latest.current.currentIndex - 1, true);
       } else if (e.key === 'Escape') {
-        latest.current.onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [goTo]);
+  }, [goTo, handleClose]);
 
   const handleDoubleTap = useCallback(
     (pageX: number, pageY: number) => {
@@ -732,7 +726,6 @@ function MediaViewer({
     }).start();
   }, [dismissY]);
 
-  // ---- Metadata panel ------------------------------------------------------
   const openMetadata = useCallback(() => {
     if (latest.current.showingMetadata) return;
     setShowingMetadata(true);
@@ -791,7 +784,6 @@ function MediaViewer({
     }).start();
   }, [chromeOpacity]);
 
-  // ---- Photo gestures: swipe navigation, pinch, double tap, vertical ------
   const gesture = useRef({
     mode: 'undecided' as
       | 'undecided'
@@ -980,7 +972,6 @@ function MediaViewer({
     ]
   );
 
-  // ---- Swipe down on the panel closes it (when scrolled to the top) --------
   const panelPan = useMemo(
     () =>
       PanResponder.create({
@@ -1017,20 +1008,18 @@ function MediaViewer({
     [panelY, closeMetadata]
   );
 
-  // ---- Android back: close panel first, then the viewer -------------------
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (latest.current.showingMetadata) {
         closeMetadata();
         return true;
       }
-      onClose();
+      handleClose();
       return true;
     });
     return () => sub.remove();
-  }, [closeMetadata, onClose]);
+  }, [closeMetadata, handleClose]);
 
-  // ---- Toolbar actions -----------------------------------------------------
   const handleHeart = useCallback(() => {
     const photo = latest.current.photos[latest.current.currentIndex];
     if (photo) latest.current.onHeartToggle(photo);
@@ -1052,7 +1041,6 @@ function MediaViewer({
     if (photo) latest.current.onDelete(photo);
   }, []);
 
-  // ---- Metadata sections ---------------------------------------------------
   const sections = useMemo<MetaSection[]>(() => {
     const out: MetaSection[] = [];
     if (!meta) return out;
@@ -1274,7 +1262,7 @@ function MediaViewer({
                   !showingMetadata &&
                   scaleRef.current <= 1.05
                 ) {
-                  closeViewerAnimated();
+                  handleClose();
                 }
               },
             } as any)
@@ -1601,7 +1589,7 @@ function MediaViewer({
             accessibilityRole="button"
           >
             <IconHeart
-              size={20}
+              size={24}
               color={
                 favorites && favorites[String(currentPhoto.id)]
                   ? colors.danger
@@ -1619,7 +1607,7 @@ function MediaViewer({
             accessibilityLabel="Share"
             accessibilityRole="button"
           >
-            <IconShare size={20} color={colors.textMuted} strokeWidth={1.8} />
+            <IconShare size={24} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
           <TouchableOpacity
             style={[
@@ -1634,7 +1622,7 @@ function MediaViewer({
             accessibilityRole="button"
             accessibilityState={{ disabled: currentPhoto.mediaType === 'video' }}
           >
-            <IconCopy size={20} color={colors.textMuted} strokeWidth={1.8} />
+            <IconCopy size={24} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.toolbarButton}
@@ -1673,7 +1661,7 @@ function MediaViewer({
 
       {currentPhoto.burstItems && currentPhoto.burstItems.length > 1 && !showingMetadata ? (
         <View
-          style={[styles.burstPanelWrap, { bottom: Math.max(insets.bottom, 12) + 84 }]}
+          style={[styles.burstPanelWrap, { bottom: Math.max(insets.bottom, 12) + 128 }]}
           pointerEvents="box-none"
         >
           {burstStripOpen ? (
@@ -1706,10 +1694,10 @@ function MediaViewer({
             style={styles.burstTogglePill}
             activeOpacity={0.8}
             onPress={() => setBurstStripOpen(v => !v)}
+            accessibilityRole="button"
+            accessibilityLabel={burstStripOpen ? 'Close burst shots' : `Show ${currentPhoto.burstItems.length} burst shots`}
           >
-            <Text style={styles.motionPillText}>
-              {burstStripOpen ? 'Close' : `${currentPhoto.burstItems.length} shots`}
-            </Text>
+            <IconCopy size={18} color={colors.textPrimary} strokeWidth={1.8} />
           </TouchableOpacity>
         </View>
       ) : null}
@@ -2009,21 +1997,22 @@ const styles = StyleSheet.create({
   },
   toolbar: {
     width: '100%',
-    maxWidth: 420,
-    height: 52,
-    borderRadius: 26,
+    maxWidth: 430,
+    height: 56,
+    borderRadius: 999,
     backgroundColor: colors.surfaceGlass,
     borderWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
   },
   burstPanelWrap: {
     position: 'absolute',
     left: 0,
     right: 0,
-    alignItems: 'center',
+    paddingLeft: 16,
+    alignItems: 'flex-start',
     zIndex: 26,
     gap: 8,
   },
@@ -2054,7 +2043,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: radii.pill,
     backgroundColor: 'rgba(20,20,22,0.78)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.2)',
   },
   motionPill: {
@@ -2065,7 +2054,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: radii.pill,
     backgroundColor: 'rgba(20,20,22,0.72)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.2)',
   },
   motionPillText: {
@@ -2143,7 +2132,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     overflow: 'hidden',
     backgroundColor: colors.surfaceInset,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     marginBottom: 10,
   },
@@ -2202,7 +2191,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.pill,
     overflow: 'hidden',
     backgroundColor: colors.surfaceInset,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2232,7 +2221,7 @@ const styles = StyleSheet.create({
     height: 22,
     borderRadius: radii.pill,
     backgroundColor: colors.surfaceInset,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     alignItems: 'center',
     justifyContent: 'center',

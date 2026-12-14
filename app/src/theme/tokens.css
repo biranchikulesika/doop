@@ -4,45 +4,45 @@
  * Single Source of Truth for CSS custom properties (Vite web shell).
  * Mirrors app/src/theme/tokens.ts.
  *
- * APPROVED PALETTE WHITELIST (8 Foundational Values Total):
- *   #000000  Pure OLED Jet Black Canvas
- *   #0F0F11  Elevated Surface (Cards, Sheets, Modals, Inputs)
- *   #18181B  Muted / Inset / Pressed Surface
- *   #27272A  1px Structural Hairline Border & Divider
- *   #FAFAFA  Primary Text Ink & Monochrome Accent
- *   #A1A1AA  Muted Text Ink
+ * SAMSUNG GALLERY (com.sec.android.gallery3d) DARK MODE PALETTE:
+ *   #010102  Root Canvas (sesl_round_and_bgcolor_dark)
+ *   #17171A  Elevated Surface (sesl_background_color_dark)
+ *   #2D2D30  Muted / Inset / Pressed Surface (sesl_gray_D4)
+ *   #FCFCFF  Primary Text Ink (sesl_text1_dark)
+ *   #A3A3A7  Muted Text Ink (sesl_secondary_text_color_dark)
+ *   #598FFF  Primary Accent (sesl_primary_dark_color_dark)
  *   #FF453A  Destructive / Danger
  */
 
 :root {
-  /* 1. 60-30-10 Tinted Neutral + Single Accent Scale (~4% cool-blue tint) */
-  --color-bg: #0b0d12;
-  --color-surface: #141821;
-  --color-surface-2: #1c212d;
-  --color-border: rgba(218, 226, 240, 0.12);
-  --color-text: #f2f5fa;
-  --color-text-muted: #949fb2;
-  --color-accent: #4f8ff7;
-  --color-accent-contrast: #0b0d12;
-  --color-danger: #e56b63;
+  /* 1. Samsung Gallery (com.sec.android.gallery3d) Dark Mode Palette */
+  --color-bg: #010102;
+  --color-surface: #17171a;
+  --color-surface-2: #2d2d30;
+  --color-border: rgba(252, 252, 255, 0.12);
+  --color-text: #fcfcff;
+  --color-text-muted: #a3a3a7;
+  --color-accent: #598fff;
+  --color-accent-contrast: #010102;
+  --color-danger: #ff453a;
 
   /* 2. Semantic Aliases */
   --fg-bg: var(--color-bg);
   --fg-surface: var(--color-surface);
   --fg-surface-inset: var(--color-surface-2);
-  --fg-surface-glass: rgba(20, 24, 33, 0.88);
-  --fg-surface-glass-heavy: rgba(20, 24, 33, 0.96);
-  --fg-overlay-scrim: rgba(11, 13, 18, 0.68);
-  --fg-overlay-subtle: rgba(218, 226, 240, 0.10);
+  --fg-surface-glass: rgba(23, 23, 26, 0.88);
+  --fg-surface-glass-heavy: rgba(23, 23, 26, 0.96);
+  --fg-overlay-scrim: rgba(1, 1, 2, 0.68);
+  --fg-overlay-subtle: rgba(252, 252, 255, 0.10);
 
   --fg-text-primary: var(--color-text);
   --fg-text-muted: var(--color-text-muted);
 
   --fg-border: var(--color-border);
-  --fg-border-strong: rgba(218, 226, 240, 0.22);
+  --fg-border-strong: rgba(252, 252, 255, 0.22);
 
   --fg-accent: var(--color-accent);
-  --fg-accent-subtle: rgba(79, 143, 247, 0.14);
+  --fg-accent-subtle: rgba(89, 143, 255, 0.14);
   --fg-accent-border: rgba(79, 143, 247, 0.34);
   --fg-danger: var(--color-danger);
   --fg-danger-subtle: rgba(229, 107, 99, 0.14);

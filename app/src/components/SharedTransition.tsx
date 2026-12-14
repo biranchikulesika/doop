@@ -214,8 +214,8 @@ export function useSharedCardTransition(
       }
     : {
         opacity: progress.interpolate({
-          inputRange: [0, 0.15, 1],
-          outputRange: [0.6, 1, 1],
+          inputRange: [0, 0.25, 1],
+          outputRange: [0, 1, 1],
         }),
         transform: [
           {

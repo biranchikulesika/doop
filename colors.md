@@ -21,19 +21,19 @@
 
 ---
 
-## 2. Approved Color Whitelist (8 Foundational Primitives)
+## 2. Approved Color Whitelist (Samsung Gallery `com.sec.android.gallery3d` Dark Mode)
 
-The entire Face Gallery design system is built from **8 foundational HEX primitives**:
+The entire Face Gallery design system is built from **8 foundational primitives** extracted directly from `com.sec.android.gallery3d`:
 
 | Category | Primitive Token | Value | Purpose / Description |
 | :--- | :--- | :--- | :--- |
-| **Canvas** | `primitives.black` | `#000000` | Pure OLED Jet Black root canvas, fullscreen viewer, sticky headers |
-| **Surface** | `primitives.surface` | `#0F0F11` | Elevated cards, modals, sheets, inputs, list containers |
-| **Muted / Inset** | `primitives.muted` | `#18181B` | Inset wells, inactive chips, pressed/hover surfaces |
-| **Border** | `primitives.border` | `#27272A` | 1px structural hairline borders and dividers |
-| **Text Primary** | `primitives.text` | `#FAFAFA` | Primary headlines, body copy, active nav items |
-| **Text Muted** | `primitives.textMuted` | `#A1A1AA` | Subtitles, metadata, timestamps, placeholders, inactive nav |
-| **Brand Accent** | `primitives.accent` | `#FAFAFA` | Primary CTAs, active tabs/chips, focus rings, favorites |
+| **Canvas** | `primitives.black` | `#010102` | `sesl_round_and_bgcolor_dark` (`basic_token_gray_100`) — root canvas, fullscreen viewer, sticky headers |
+| **Surface** | `primitives.surface` | `#17171A` | `sesl_background_color_dark` (`basic_token_gray_95`) — elevated cards, modals, sheets, inputs |
+| **Muted / Inset** | `primitives.muted` | `#2D2D30` | `sesl_gray_D4` — inset wells, inactive chips, pressed/hover surfaces |
+| **Border** | `primitives.border` | `rgba(252, 252, 255, 0.12)` | 1px structural hairline borders and dividers |
+| **Text Primary** | `primitives.text` | `#FCFCFF` | `sesl_text1_dark` (`basic_token_gray_01`) — primary headlines, body copy, active nav items |
+| **Text Muted** | `primitives.textMuted` | `#A3A3A7` | `sesl_secondary_text_color_dark` (`basic_token_gray_40`) — subtitles, metadata, timestamps, inactive nav |
+| **Brand Accent** | `primitives.accent` | `#598FFF` | `sesl_primary_dark_color_dark` (`basic_token_primary_40`) — primary CTAs, toggles, focus rings |
 | **Danger** | `primitives.danger` | `#FF453A` | Destructive actions (delete photo, remove name, errors) |
 
 ---
