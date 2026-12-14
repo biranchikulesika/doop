@@ -5,7 +5,6 @@
   if (!page) return;
 
   const navItems = [
-    { id: 'home', label: 'Home', href: '/' },
     { id: 'privacy', label: 'Privacy', href: '/privacy' },
     { id: 'terms', label: 'Terms', href: '/terms' },
   ];

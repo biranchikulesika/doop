@@ -24,8 +24,11 @@ body {
 
 .page {
   max-width: 720px;
+  min-height: 100vh;
   margin: 0 auto;
-  padding: 28px 20px 56px;
+  padding: 24px 22px 32px;
+  display: flex;
+  flex-direction: column;
 }
 
 .topbar {
@@ -33,7 +36,6 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 36px;
 }
 
 .brand {
@@ -80,32 +82,41 @@ body {
   color: var(--text);
 }
 
+main:not(.hero) {
+  padding-top: 40px;
+}
+
 .hero {
-  background: var(--surface);
-  border-radius: 26px;
-  padding: 40px 28px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 12px 32px;
   text-align: center;
 }
 
 .hero-logo {
-  width: 72px;
-  height: 72px;
-  border-radius: 20px;
-  margin: 0 auto 18px;
+  width: 80px;
+  height: 80px;
+  border-radius: 22px;
+  margin: 0 auto 22px;
   display: block;
 }
 
 .hero h1 {
-  margin: 0 0 10px;
-  font-size: 32px;
-  letter-spacing: -0.6px;
+  margin: 0 0 12px;
+  font-size: 38px;
+  line-height: 1.15;
+  letter-spacing: -0.9px;
 }
 
 .hero p {
-  margin: 0 auto 24px;
-  max-width: 440px;
+  margin: 0 auto 28px;
+  max-width: 420px;
   color: var(--text-muted);
-  font-size: 16px;
+  font-size: 17px;
+  line-height: 1.55;
 }
 
 .actions {
@@ -135,8 +146,8 @@ body {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 18px;
-  margin-top: 24px;
+  gap: 22px;
+  margin-top: 32px;
 }
 
 .social-row a {
@@ -192,7 +203,8 @@ section.card a:hover {
 }
 
 .footer {
-  margin-top: 36px;
+  margin-top: auto;
+  padding-top: 36px;
   text-align: center;
   color: var(--text-muted);
   font-size: 13px;
