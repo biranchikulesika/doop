@@ -108,6 +108,7 @@ class GalleryDb(private val context: Context) :
           updated_at_ms   INTEGER NOT NULL
         )
         """.trimIndent())
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_metadata_loc ON media_metadata(location_label)")
 
     db.execSQL(
         """
@@ -156,6 +157,7 @@ class GalleryDb(private val context: Context) :
         )
         """.trimIndent())
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_jobs_ready ON analysis_jobs(status, priority, next_retry_ms, id)")
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_jobs_media_task ON analysis_jobs(media_id, task)")
 
     db.execSQL(
         """
@@ -286,6 +288,7 @@ class GalleryDb(private val context: Context) :
         )
         """.trimIndent())
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_col_items_col ON collection_items(collection_id, sort_order)")
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_collections_type_time ON collections(collection_type, start_ms DESC)")
 
     // Smart tags for scenes, objects, animals, events, and user-defined labels.
     db.execSQL(
@@ -506,7 +509,7 @@ class GalleryDb(private val context: Context) :
                 insertMediaStmt.bindLong(12, gen)
                 val rowId = insertMediaStmt.executeInsert()
                 inserted++
-                if (mediaType == "image" && rowId > 0) {
+                if ((mediaType == "image" || mediaType == "video") && rowId > 0) {
                   enqueueJobStmt.clearBindings()
                   enqueueJobStmt.bindLong(1, rowId)
                   enqueueJobStmt.bindString(2, DET_MODEL_ID)
@@ -533,7 +536,7 @@ class GalleryDb(private val context: Context) :
                   updateMediaStmt.bindLong(10, rowId)
                   updateMediaStmt.executeUpdateDelete()
                   updated++
-                  if (mediaType == "image" && (prevMod != modS || prevSize != fileSize)) {
+                  if ((mediaType == "image" || mediaType == "video") && (prevMod != modS || prevSize != fileSize)) {
                     // File was replaced/edited in place: re-queue detection.
                     db.execSQL("DELETE FROM faces WHERE media_id = ?", arrayOf(rowId))
                     db.execSQL(
@@ -555,6 +558,18 @@ class GalleryDb(private val context: Context) :
 
       scanCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image")
       scanCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video")
+
+      // Ensure any previously synced videos also have a queued face_detect job.
+      db.execSQL(
+          """
+          INSERT OR IGNORE INTO analysis_jobs(media_id, task, model_id, model_version, priority,
+                                            status, attempts, next_retry_ms, last_error,
+                                            depends_on_task, updated_at_ms)
+          SELECT id, 'face_detect', ?, ?, 40, 'pending', 0, 0, NULL, NULL, ?
+          FROM media
+          WHERE media_type = 'video' AND is_deleted = 0
+          """.trimIndent(),
+          arrayOf(DET_MODEL_ID, DET_MODEL_VER, now))
 
       // Soft-delete rows not seen in this MediaStore generation.
       val delStmt = db.compileStatement("UPDATE media SET is_deleted = 1 WHERE is_deleted = 0 AND last_seen_gen < ?")

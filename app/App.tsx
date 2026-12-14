@@ -4,6 +4,7 @@
  * Zero engineering jargon, zero technical badges. Just a pure consumer photo gallery.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { version as APP_VERSION } from './package.json';
 import {
   AppState,
   BackHandler,
@@ -22,6 +23,7 @@ import {
   useWindowDimensions,
   View,
   Animated,
+  Linking,
 } from 'react-native';
 import {
   SafeAreaProvider,
@@ -31,7 +33,7 @@ import {
 
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { GalleryNative, type GalleryImage } from './src/native/gallery';
-import { facesIn, detectPets, detectExpression, detectScene, releaseSessions } from './src/ml/ort';
+import { facesIn, detectPets, detectObjects, detectExpression, detectScene, releaseSessions } from './src/ml/ort';
 import { parseSearchQuery } from './src/index/smartSearch';
 import { type ViewerFacePerson } from './src/components/MediaViewer';
 import { ZoomableMediaGrid } from './src/components/ZoomableMediaGrid';
@@ -1066,7 +1068,6 @@ function GalleryMain() {
     }).start();
   }, [isInsideDetail, navAnim]);
 
-  // ---- Pull-to-reveal stretchy section header ----
   // The big section title stays hidden while browsing and only slides back into
   // view when the user drags the content down from the very top.
   const sectionTitle =
@@ -1264,6 +1265,10 @@ function GalleryMain() {
                         await GalleryNative.saveObservationDb(g.id, 'doc_type', 'scene_doc_v1', 'Documents', 0.85).catch(() => {});
                       }
                     }
+                    const objs = await detectObjects(rgba, width, height).catch(() => []);
+                    for (const obj of objs) {
+                      await GalleryNative.saveObservationDb(g.id, 'object', 'pet_det_v1', obj.label, obj.score).catch(() => {});
+                    }
                     if ((g.uri || '').toLowerCase().includes('screenshot')) {
                       await GalleryNative.saveObservationDb(g.id, 'scene', 'scene_doc_v1', 'Screenshots', 0.95).catch(() => {});
                     } else {
@@ -1273,6 +1278,7 @@ function GalleryMain() {
                       }
                     }
                     await GalleryNative.computeDHashDb(g.id).catch(() => '');
+                    void GalleryNative.getMetadata(g.id).catch(() => {});
                   }
                 }
                 await GalleryNative.saveFaceObservationsDb(
@@ -2274,7 +2280,6 @@ function GalleryMain() {
     return groupMediaByDate(items, picturesColumns, picturesGranularity, w, true);
   }, [selectedAlbum, photoMetaMap, picturesColumns, picturesGranularity, winWidth]);
 
-  // ---- Photo viewer (SCREEN 3): open, heart, share, delete ----------------
   const isPinchingRef = useRef(false);
   const lastPinchEndAtRef = useRef(0);
   const handlePinchActiveChange = useCallback((active: boolean) => {
@@ -2571,7 +2576,6 @@ function GalleryMain() {
   return (
     <View style={styles.root}>
       <StatusBar barStyle="light-content" backgroundColor="transparent" translucent={true} />
-      {/* ================= STRETCHY PULL-TO-REVEAL SECTION HEADER ================= */}
       <Animated.View
         pointerEvents="none"
         style={[
@@ -2593,7 +2597,6 @@ function GalleryMain() {
 
       {/* Main Viewport */}
       <View style={styles.mainViewport}>
-        {/* ================= TAB 1: PICTURES ================= */}
         <View style={[styles.tabContainer, activeMainTab !== 'pictures' && styles.hiddenTab]}>
           <ZoomableMediaGrid<GallerySectionItem>
             sections={picturesSectionItems}
@@ -2647,7 +2650,6 @@ function GalleryMain() {
           />
         </View>
 
-        {/* ================= TAB 2: PEOPLE ================= */}
         <View style={[styles.tabContainer, activeMainTab !== 'people' && styles.hiddenTab]}>
           {/* 3-Column People Grid */}
           <Animated.FlatList
@@ -2810,7 +2812,6 @@ function GalleryMain() {
           />
         </View>
 
-        {/* ================= TAB 3: ALBUMS ================= */}
         <View style={[styles.tabContainer, activeMainTab !== 'albums' && styles.hiddenTab]}>
           <Animated.ScrollView
             contentContainerStyle={[styles.albumsGrid, { paddingTop: contentTopPadding }]}
@@ -2882,7 +2883,6 @@ function GalleryMain() {
         </View>
       </View>
 
-      {/* ================= FLOATING LIQUID GLASS NAVBAR ================= */}
       <Animated.View
         style={[
           styles.floatingNavWrapper,
@@ -2993,7 +2993,6 @@ function GalleryMain() {
         </View>
       </Animated.View>
 
-      {/* ================= MANAGE MENU (4x2 floating grid card above bottom navbar) ================= */}
       {menuOpen && !isInsideDetail && (() => {
         const activeMedia: MediaItem[] = (galleryPhotos.length > 0 ? galleryPhotos : state?.images ?? [])
           .filter(img => !trashedIds.has(img.id));
@@ -3119,7 +3118,6 @@ function GalleryMain() {
         );
       })()}
 
-      {/* ================= DEDICATED FULL-SCREEN SEARCH SCREEN ================= */}
       {isSearchActive && (
         <View style={[StyleSheet.absoluteFillObject, styles.searchScreenRoot, { zIndex: 110, paddingTop: topInset }]}>
           {/* Top Bar with Back Arrow */}
@@ -3283,7 +3281,6 @@ function GalleryMain() {
             </View>
           )}
 
-          {/* ================= FIXED BOTTOM SEARCH COMPOSER ================= */}
           <View
             style={[
               styles.bottomComposerWrapper,
@@ -3345,8 +3342,6 @@ function GalleryMain() {
         </View>
       )}
 
-      {/* ================= MODAL 1: Person Album Detail ================= */}
-      {/* ================= SCREEN 1: Person Album Detail ================= */}
       {selectedPerson && (
         <Animated.View
           style={[
@@ -3691,7 +3686,6 @@ function GalleryMain() {
         </Animated.View>
       )}
 
-      {/* ================= SCREEN 2: Album Detail ================= */}
       {selectedAlbum && (
         <Animated.View
           style={[
@@ -3741,7 +3735,6 @@ function GalleryMain() {
         </Animated.View>
       )}
 
-      {/* ================= SCREEN 3: Fullscreen Photo Viewer ================= */}
       {previewPhotos.length > 0 && (
         <View
           style={[
@@ -3768,7 +3761,6 @@ function GalleryMain() {
         </View>
       )}
 
-      {/* ================= SCREEN 4: Recycle Bin ================= */}
       {recycleBinOpen && (
         <View style={[StyleSheet.absoluteFillObject, styles.albumRoot, { zIndex: 120, paddingTop: topInset }]}>
           <View style={styles.albumTopBar}>
@@ -3831,7 +3823,6 @@ function GalleryMain() {
         </View>
       )}
 
-      {/* ================= SCREEN: Add / Rename name ================= */}
       <Modal
         visible={!!editingPerson}
         transparent={true}
@@ -4046,7 +4037,6 @@ function GalleryMain() {
         </View>
       </Modal>
 
-      {/* ================= SCREEN: Change cover image (full-screen) ================= */}
       <Modal
         visible={Boolean(coverPickerPerson)}
         transparent={false}
@@ -4167,7 +4157,6 @@ function GalleryMain() {
         </View>
       </Modal>
 
-      {/* ================= MULTI-SELECT FLOATING BAR (Pictures, Person, Album) ================= */}
       {multiSelectActive && (() => {
         const activePool = selectedAlbum
           ? selectedAlbumSectionItems.flatMap(s => (s.type === 'row' ? s.photos : []))
@@ -4341,7 +4330,6 @@ function GalleryMain() {
         );
       })()}
 
-      {/* ================= SETTINGS PAGE (Full-screen One UI style) ================= */}
       {settingsOpen && (
         <View style={[StyleSheet.absoluteFillObject, styles.settingsFullPageRoot, { paddingTop: topInset }]}>
           <View style={styles.settingsFullPageHeader}>
@@ -4355,7 +4343,7 @@ function GalleryMain() {
             >
               <IconBack size={24} color={colors.textPrimary} />
             </TouchableOpacity>
-            <Text style={styles.settingsFullPageTitle}>Settings</Text>
+            <Text style={styles.settingsFullPageTitle}>Gallery settings</Text>
           </View>
 
           <ScrollView
@@ -4371,8 +4359,7 @@ function GalleryMain() {
             <View style={styles.settingsCardGroup}>
               <View style={styles.settingsRow}>
                 <View style={styles.settingsRowTextCol}>
-                  <Text style={styles.settingsRowTitle}>Photos on this device</Text>
-                  <Text style={styles.settingsRowSummary}>Indexed locally from device storage</Text>
+                  <Text style={styles.settingsRowTitle}>Photos</Text>
                 </View>
                 <Text style={styles.settingsRowValue}>
                   {albumsContent?.allDisplayImages.length ?? 0}
@@ -4393,8 +4380,7 @@ function GalleryMain() {
                     }}
                   >
                     <View style={styles.settingsRowTextCol}>
-                      <Text style={styles.settingsRowTitle}>Review unnamed people</Text>
-                      <Text style={styles.settingsRowSummary}>Name detected face groups</Text>
+                      <Text style={styles.settingsRowTitle}>Unnamed people</Text>
                     </View>
                     <View style={styles.settingsSheetRowTrailing}>
                       <Text style={styles.settingsRowValue}>{unnamedPeopleCount}</Text>
@@ -4405,81 +4391,51 @@ function GalleryMain() {
               )}
             </View>
 
-            {/* Section: View */}
-            <Text style={styles.settingsCategoryLabel}>View</Text>
+            {/* Section: Permissions */}
+            <Text style={styles.settingsCategoryLabel}>Permissions</Text>
             <View style={styles.settingsCardGroup}>
               <TouchableOpacity
                 style={styles.settingsRow}
                 activeOpacity={0.7}
-                onPress={() => stepGridZoom(picturesColumns >= 12 ? -1 : 1)}
-              >
-                <View style={styles.settingsRowTextCol}>
-                  <Text style={styles.settingsRowTitle}>Grid layout</Text>
-                  <Text style={styles.settingsRowSummary}>
-                    {`${picturesColumns} columns · ${picturesGranularityLabel} grouping`}
-                  </Text>
-                </View>
-                <Text style={styles.settingsRowValue}>{picturesColumns}</Text>
-              </TouchableOpacity>
-            </View>
-
-            {/* Section: Privacy & Storage */}
-            <Text style={styles.settingsCategoryLabel}>Privacy & storage</Text>
-            <View style={styles.settingsCardGroup}>
-              <TouchableOpacity
-                style={styles.settingsRow}
-                activeOpacity={0.7}
+                accessibilityRole="button"
+                accessibilityLabel="Files and media permissions"
                 onPress={() => {
-                  setSettingsOpen(false);
-                  setRecycleBinOpen(true);
+                  if (Platform.OS !== 'web') {
+                    Linking.openSettings().catch(() => {});
+                  }
                 }}
               >
                 <View style={styles.settingsRowTextCol}>
-                  <Text style={styles.settingsRowTitle}>Recycle bin</Text>
-                  <Text style={styles.settingsRowSummary}>Restore or permanently delete items</Text>
+                  <Text style={styles.settingsRowTitle}>Photos and videos</Text>
+                  <Text style={styles.settingsRowSummary}>
+                    Manage access in Settings
+                  </Text>
                 </View>
-                <View style={styles.settingsSheetRowTrailing}>
-                  <Text style={styles.settingsRowValue}>{trashedPhotos.length}</Text>
-                  <Text style={styles.menuRowChevron}>›</Text>
-                </View>
+                <Text style={styles.menuRowChevron}>›</Text>
               </TouchableOpacity>
-              {recentSearches.length > 0 && (
-                <>
-                  <View style={styles.settingsRowDivider} />
-                  <TouchableOpacity
-                    style={styles.settingsRow}
-                    activeOpacity={0.7}
-                    accessibilityRole="button"
-                    accessibilityLabel="Clear recent searches"
-                    onPress={clearAllRecentSearches}
-                  >
-                    <View style={styles.settingsRowTextCol}>
-                      <Text style={styles.settingsRowTitle}>Clear recent searches</Text>
-                      <Text style={styles.settingsRowSummary}>
-                        {`${recentSearches.length} saved search terms`}
-                      </Text>
-                    </View>
-                    <Text style={styles.settingsSheetAction}>Clear</Text>
-                  </TouchableOpacity>
-                </>
-              )}
             </View>
 
-            {/* Section: About doop */}
-            <Text style={styles.settingsCategoryLabel}>About doop</Text>
+            {/* Section: Privacy */}
+            <Text style={styles.settingsCategoryLabel}>Privacy</Text>
+            <View style={styles.settingsCardGroup}>
+              <View style={styles.settingsRow}>
+                <View style={styles.settingsRowTextCol}>
+                  <Text style={styles.settingsRowTitle}>Private by design</Text>
+                  <Text style={styles.settingsRowSummary}>
+                    Your photos never leave this device.
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            {/* Section: About Gallery */}
+            <Text style={styles.settingsCategoryLabel}>About</Text>
             <View style={styles.settingsCardGroup}>
               <View style={styles.settingsRow}>
                 <View style={styles.settingsRowTextCol}>
                   <Text style={styles.settingsRowTitle}>Version</Text>
                 </View>
-                <Text style={styles.settingsRowValue}>1.0</Text>
-              </View>
-              <View style={styles.settingsRowDivider} />
-              <View style={styles.settingsRow}>
-                <View style={styles.settingsRowTextCol}>
-                  <Text style={styles.settingsRowTitle}>On-device intelligence</Text>
-                  <Text style={styles.settingsRowSummary}>100% local · No cloud upload</Text>
-                </View>
+                <Text style={styles.settingsRowValue}>{APP_VERSION}</Text>
               </View>
             </View>
           </ScrollView>
@@ -5302,14 +5258,14 @@ const styles = StyleSheet.create({
   },
   dockItem: {
     flex: 1,
-    height: 44,
+    height: 48,
     alignItems: 'center',
     justifyContent: 'center',
   },
   dockIconPill: {
-    width: 48,
-    height: 34,
-    borderRadius: 17,
+    width: 64,
+    height: 44,
+    borderRadius: 22,
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
@@ -5717,7 +5673,6 @@ const styles = StyleSheet.create({
     height: '100%',
     backgroundColor: colors.surface,
   },
-  // ---- Name screen (add / rename) ----
   nameScreenRoot: {
     flex: 1,
     backgroundColor: colors.bg,

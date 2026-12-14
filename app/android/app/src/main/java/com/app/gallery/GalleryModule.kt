@@ -849,7 +849,32 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
           // panel. gpsAddress is optional in JS — resolving without it is fine.
           val geo = geocodeExecutor.submit<String?> { reverseGeocode(lat, lon) }
           try {
-            geo.get(2, TimeUnit.SECONDS)?.let { map.putString("gpsAddress", it) }
+            geo.get(2, TimeUnit.SECONDS)?.let { addr ->
+              map.putString("gpsAddress", addr)
+              ioPool.execute {
+                try {
+                  val db = GalleryDb.get(reactApplicationContext).writableDatabase
+                  var mid = -1L
+                  db.rawQuery("SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1", arrayOf(id.toLong().toString())).use { mc ->
+                    if (mc.moveToFirst()) mid = mc.getLong(0)
+                  }
+                  if (mid >= 0L) {
+                    db.execSQL(
+                        """
+                        INSERT INTO media_metadata(media_id, latitude, longitude, location_label, updated_at_ms)
+                        VALUES(?, ?, ?, ?, ?)
+                        ON CONFLICT(media_id) DO UPDATE SET
+                          latitude = excluded.latitude,
+                          longitude = excluded.longitude,
+                          location_label = excluded.location_label,
+                          updated_at_ms = excluded.updated_at_ms
+                        """.trimIndent(),
+                        arrayOf<Any>(mid, lat, lon, addr, System.currentTimeMillis())
+                    )
+                  }
+                } catch (_: Exception) {}
+              }
+            }
           } catch (_: TimeoutException) {
             geo.cancel(false)
           } catch (_: Exception) {
@@ -1744,6 +1769,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         return
       }
       val escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+      val like = "%$escaped%"
       val db = GalleryDb.get(reactApplicationContext).readableDatabase
       val arr = Arguments.createArray()
       db.rawQuery(
@@ -1751,12 +1777,23 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
           SELECT DISTINCT m.mediastore_id
           FROM observations o
           JOIN media m ON m.id = o.media_id
-          WHERE o.obs_type IN ('ocr_block', 'scene', 'doc_type', 'expression', 'outfit', 'pet')
+          WHERE o.obs_type IN ('ocr_block', 'scene', 'doc_type', 'expression', 'outfit', 'pet', 'object')
             AND m.is_deleted = 0
             AND LOWER(o.label) LIKE ? ESCAPE '\'
+          UNION
+          SELECT DISTINCT m.mediastore_id
+          FROM media_metadata mm
+          JOIN media m ON m.id = mm.media_id
+          WHERE m.is_deleted = 0
+            AND LOWER(COALESCE(mm.location_label, '') || ' ' || COALESCE(mm.device_model, '') || ' ' || COALESCE(mm.lens_info, '') || ' ' || COALESCE(mm.relative_path, '')) LIKE ? ESCAPE '\'
+          UNION
+          SELECT DISTINCT m.mediastore_id
+          FROM media m
+          WHERE m.is_deleted = 0
+            AND LOWER(COALESCE(m.bucket_name, '') || ' ' || COALESCE(m.content_uri, '')) LIKE ? ESCAPE '\'
           LIMIT 250
           """.trimIndent(),
-          arrayOf("%$escaped%")
+          arrayOf(like, like, like)
       ).use { c ->
         while (c.moveToNext()) {
           arr.pushDouble(c.getLong(0).toDouble())

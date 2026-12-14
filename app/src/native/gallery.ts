@@ -253,9 +253,11 @@ export const GalleryNative = {
     isCharging: boolean;
   }> => required(Gallery, 'Gallery').getDeviceHealth(),
 
+  /** Moves or restores MediaStore items using Android 11+ `MediaStore.createTrashRequest`. */
   trashMedia: (ids: number[], isTrashed: boolean): Promise<boolean> =>
     required(Gallery, 'Gallery').trashMedia(ids, isTrashed),
 
+  /** Samples video keyframes at `fps` (capped at `maxFrames`, scaled to `<= maxDim`). */
   extractVideoFrames: (
     id: number,
     fps?: number,
@@ -264,18 +266,23 @@ export const GalleryNative = {
   ): Promise<Array<{ timestampMs: number; width: number; height: number; rgbaBase64: string }>> =>
     required(Gallery, 'Gallery').extractVideoFrames(id, fps ?? 1, maxFrames ?? 60, maxDim ?? 640),
 
+  /** Returns persisted pet observations (`obs_type = 'pet'`) from SQLite. */
   getPetsFromDb: (): Promise<any[]> =>
     required(Gallery, 'Gallery').getPetsFromDb(),
 
+  /** Persists pet detections for a MediaStore ID into `observations`. */
   savePetObservationsDb: (id: number, detectionsJson: string): Promise<boolean> =>
     required(Gallery, 'Gallery').savePetObservationsDb(id, detectionsJson),
 
+  /** Extracts on-device OCR text via ML Kit and stores it under `obs_type = 'ocr_block'`. */
   extractTextFromMedia: (id: number): Promise<string> =>
     required(Gallery, 'Gallery').extractTextFromMedia(id),
 
+  /** Searches `ocr_block` observations for a case-insensitive substring match. */
   searchOcrDb: (query: string): Promise<number[]> =>
     required(Gallery, 'Gallery').searchOcrDb(query),
 
+  /** Persists a generic AI observation (`scene`, `doc_type`, `expression`, etc.) into SQLite. */
   saveObservationDb: (
     id: number,
     obsType: string,
@@ -285,18 +292,23 @@ export const GalleryNative = {
   ): Promise<boolean> =>
     required(Gallery, 'Gallery').saveObservationDb(id, obsType, modelId, label, confidence),
 
+  /** Queries all indexed `observations` (`ocr_block`, `scene`, `doc_type`, `expression`, `outfit`, `pet`). */
   searchObservationsDb: (query: string): Promise<number[]> =>
     required(Gallery, 'Gallery').searchObservationsDb(query),
 
+  /** Computes and stores a 64-bit perceptual `dHash` (`9x8` grayscale) for duplicate detection. */
   computeDHashDb: (id: number): Promise<string> =>
     required(Gallery, 'Gallery').computeDHashDb(id),
 
+  /** Returns groups of `mediastore_id`s sharing an identical `dHash`. */
   getDuplicateGroupsDb: (): Promise<Array<{ dhash: string; mediaIds: number[] }>> =>
     required(Gallery, 'Gallery').getDuplicateGroupsDb(),
 
+  /** Clusters media by 6-hour `date_taken_ms` gaps (`>= 4` items) into `collections`. */
   buildEventCollectionsDb: (): Promise<number> =>
     required(Gallery, 'Gallery').buildEventCollectionsDb(),
 
+  /** Returns persisted event/memory collections with their `mediastore_id`s. */
   getCollectionsDb: (): Promise<Array<{ id: number; title: string; startMs: number; endMs: number; mediaIds: number[] }>> =>
     required(Gallery, 'Gallery').getCollectionsDb(),
 };

@@ -39,6 +39,7 @@ const SYNONYM_GROUPS: string[][] = [
   ['marriage', 'wedding', 'bride', 'groom'],
   ['dancing', 'dance', 'party', 'stage'],
   ['nature', 'mountain', 'forest', 'beach', 'sea', 'sunset', 'landscape'],
+  ['flower', 'flowers', 'rose', 'roses', 'plant', 'plants'],
   ['night', 'dark', 'evening'],
   ['documents', 'document', 'doc', 'docs', 'receipt', 'receipts', 'bill', 'invoice'],
   ['screenshots', 'screenshot'],

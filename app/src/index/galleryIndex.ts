@@ -80,9 +80,7 @@ export function pairKey(a: string, b: string): string {
   return a < b ? `${a}|${b}` : `${b}|${a}`;
 }
 
-/* -------------------------------------------------------------------------- */
 /* Cluster cache                                                              */
-/* -------------------------------------------------------------------------- */
 
 type FaceRef = {
   imageId: number;
@@ -195,9 +193,7 @@ function dropDeadLabels(refs: FaceRef[]): void {
   }
 }
 
-/* -------------------------------------------------------------------------- */
 /* Persistence                                                                */
-/* -------------------------------------------------------------------------- */
 
 /**
  * In-memory mirror of the persisted index. `face_index.json` holds every
@@ -272,9 +268,7 @@ export function touchPersisted(state: Persisted): Persisted {
   return { ...state, labels: { ...state.labels } };
 }
 
-/* -------------------------------------------------------------------------- */
 /* Clustering (exact and incremental)                                         */
-/* -------------------------------------------------------------------------- */
 
 /**
  * Full average-linkage re-cluster over every indexed face. Synchronous — use
@@ -420,9 +414,7 @@ export async function ensureClusters(state: Persisted): Promise<Persisted> {
   return reclusterExact(state);
 }
 
-/* -------------------------------------------------------------------------- */
 /* Indexing                                                                   */
-/* -------------------------------------------------------------------------- */
 
 export const BATCH_LIMIT = 20;
 
@@ -547,9 +539,7 @@ export async function indexNewImages(
   return current;
 }
 
-/* -------------------------------------------------------------------------- */
 /* People (the cached view over the clusters)                                 */
-/* -------------------------------------------------------------------------- */
 
 /**
  * Group every indexed face into people, largest group first.

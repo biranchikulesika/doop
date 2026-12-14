@@ -4,13 +4,13 @@
  * Single Source of Truth for CSS custom properties (Vite web shell).
  * Mirrors app/src/theme/tokens.ts.
  *
- * APPROVED PALETTE WHITELIST (8 Foundational Values Total):
- *   #000000  Pure OLED Jet Black Canvas
- *   #0F0F11  Elevated Surface (Cards, Sheets, Modals, Inputs)
- *   #18181B  Muted / Inset / Pressed Surface
- *   #27272A  1px Structural Hairline Border & Divider
- *   #FAFAFA  Primary Text Ink & Monochrome Accent
- *   #A1A1AA  Muted Text Ink
+ * SAMSUNG GALLERY (com.sec.android.gallery3d) DARK MODE PALETTE:
+ *   #010102  Root Canvas (sesl_round_and_bgcolor_dark)
+ *   #17171A  Elevated Surface (sesl_background_color_dark)
+ *   #2D2D30  Muted / Inset / Pressed Surface (sesl_gray_D4)
+ *   #FCFCFF  Primary Text Ink (sesl_text1_dark)
+ *   #A3A3A7  Muted Text Ink (sesl_secondary_text_color_dark)
+ *   #598FFF  Primary Accent (sesl_primary_dark_color_dark)
  *   #FF453A  Destructive / Danger
  */
 

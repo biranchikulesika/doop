@@ -156,12 +156,10 @@ const numVal = (v: unknown): number | null =>
 const strVal = (v: unknown): string | null =>
   typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
 
-// ---------------------------------------------------------------------------
 // Small OpenStreetMap tile mosaic used as the location preview. Tiles are
 // public OSM tiles; attribution is rendered over the map. If the device is
 // offline the tiles fail to load and the map hides itself, leaving the
 // (possibly also missing) address.
-// ---------------------------------------------------------------------------
 const MAP_ZOOM = 15;
 const TILE_SIZE = 256;
 
@@ -265,7 +263,6 @@ function MapPreview({
   );
 }
 
-// ---------------------------------------------------------------------------
 
 function MediaViewer({
   photos,
@@ -508,7 +505,6 @@ function MediaViewer({
   const imageFitRef = useRef(imageFit);
   imageFitRef.current = imageFit;
 
-  // ---- Metadata ------------------------------------------------------------
   useEffect(() => {
     const photo = photos[currentIndex];
     if (!photo) {
@@ -546,7 +542,6 @@ function MediaViewer({
     }
   }, [photos.length, currentIndex]);
 
-  // ---- Zoom / pan helpers --------------------------------------------------
   const clampOffsets = useCallback((s: number) => {
     const fit = imageFitRef.current;
     const maxX = Math.max(0, (fit.w * s - SCREEN_WIDTH) / 2);
@@ -731,7 +726,6 @@ function MediaViewer({
     }).start();
   }, [dismissY]);
 
-  // ---- Metadata panel ------------------------------------------------------
   const openMetadata = useCallback(() => {
     if (latest.current.showingMetadata) return;
     setShowingMetadata(true);
@@ -790,7 +784,6 @@ function MediaViewer({
     }).start();
   }, [chromeOpacity]);
 
-  // ---- Photo gestures: swipe navigation, pinch, double tap, vertical ------
   const gesture = useRef({
     mode: 'undecided' as
       | 'undecided'
@@ -979,7 +972,6 @@ function MediaViewer({
     ]
   );
 
-  // ---- Swipe down on the panel closes it (when scrolled to the top) --------
   const panelPan = useMemo(
     () =>
       PanResponder.create({
@@ -1016,7 +1008,6 @@ function MediaViewer({
     [panelY, closeMetadata]
   );
 
-  // ---- Android back: close panel first, then the viewer -------------------
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (latest.current.showingMetadata) {
@@ -1029,7 +1020,6 @@ function MediaViewer({
     return () => sub.remove();
   }, [closeMetadata, handleClose]);
 
-  // ---- Toolbar actions -----------------------------------------------------
   const handleHeart = useCallback(() => {
     const photo = latest.current.photos[latest.current.currentIndex];
     if (photo) latest.current.onHeartToggle(photo);
@@ -1051,7 +1041,6 @@ function MediaViewer({
     if (photo) latest.current.onDelete(photo);
   }, []);
 
-  // ---- Metadata sections ---------------------------------------------------
   const sections = useMemo<MetaSection[]>(() => {
     const out: MetaSection[] = [];
     if (!meta) return out;

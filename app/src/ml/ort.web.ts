@@ -43,3 +43,11 @@ export async function detectScene(
 ): Promise<{ label: string; confidence: number } | null> {
   return null;
 }
+
+export async function detectObjects(
+  _rgba: Uint8Array,
+  _width: number,
+  _height: number,
+): Promise<Array<{ label: string; score: number }>> {
+  return [];
+}
