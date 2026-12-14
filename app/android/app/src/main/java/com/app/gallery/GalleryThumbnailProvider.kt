@@ -6,12 +6,14 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
+import com.app.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
@@ -41,7 +43,7 @@ import java.util.concurrent.Executors
 class GalleryThumbnailProvider : ContentProvider() {
 
   companion object {
-    const val AUTHORITY = "com.app.gallery.thumb"
+    val AUTHORITY = "${BuildConfig.APPLICATION_ID}.thumb"
 
     /**
      * Grid and dock cells render at ~108dp @3x ≈ 324px, so 360 covers every
@@ -94,7 +96,8 @@ class GalleryThumbnailProvider : ContentProvider() {
     val idStr = uri.lastPathSegment ?: throw FileNotFoundException("missing id in $uri")
     val id = idStr.toLongOrNull() ?: throw FileNotFoundException("bad id '$idStr'")
     val mod = uri.getQueryParameter("mod")?.toLongOrNull() ?: 0L
-    val size = REQUESTED_SIZE
+    val isVideo = uri.getQueryParameter("t") == "v"
+    val size = (uri.getQueryParameter("size")?.toIntOrNull() ?: REQUESTED_SIZE).coerceIn(160, 480)
     val key = "$id:$mod:$size"
 
     // 1) memory hit — stream the encoded bytes through a pipe.
@@ -107,16 +110,21 @@ class GalleryThumbnailProvider : ContentProvider() {
       return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
-    // 3) generate a size-bounded thumbnail. Never the original file.
-    val bitmap =
-        generateThumbnail(id, size)
-            ?: throw FileNotFoundException("thumbnail unavailable for $id")
+    // 3) Samsung-style EXIF-first fast path for images: serve embedded EXIF JPEG
+    // bytes directly (no bitmap decode or JPEG re-encode) when large enough and unrotated.
+    val exifBytes = if (!isVideo) tryExtractExifThumb(id) else null
     val bytes =
-        ByteArrayOutputStream().use { out ->
-          bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
-          out.toByteArray()
-        }
-    bitmap.recycle()
+        exifBytes
+            ?: run {
+              val bitmap =
+                  generateThumbnail(id, size, isVideo)
+                      ?: throw FileNotFoundException("thumbnail unavailable for $id")
+              ByteArrayOutputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                bitmap.recycle()
+                out.toByteArray()
+              }
+            }
     memThumbs.put(key, bytes)
 
     // Persist to disk asynchronously so the Binder openFile() returns immediately.
@@ -138,20 +146,56 @@ class GalleryThumbnailProvider : ContentProvider() {
   }
 
   /**
+   * Fast EXIF-first path (mirrors Samsung Gallery LocalThumbnailLoaderImpl.getThumbnailFromJpeg):
+   * extracts the embedded EXIF JPEG bytes without decoding or re-encoding a full bitmap,
+   * skipping rotated or tiny (<120px) thumbnails so quality and orientation stay exact.
+   */
+  private fun tryExtractExifThumb(id: Long): ByteArray? {
+    val resolver = context?.contentResolver ?: return null
+    val imageUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+    return try {
+      val exif =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            resolver.openFileDescriptor(imageUri, "r")?.use { pfd ->
+              ExifInterface(pfd.fileDescriptor)
+            }
+          } else {
+            resolver.openInputStream(imageUri)?.use { stream -> ExifInterface(stream) }
+          } ?: return null
+      val orientation =
+          exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+      if (orientation != ExifInterface.ORIENTATION_NORMAL &&
+          orientation != ExifInterface.ORIENTATION_UNDEFINED) {
+        return null
+      }
+      val thumbBytes = if (exif.hasThumbnail()) exif.thumbnail else null
+      if (thumbBytes == null || thumbBytes.isEmpty()) return null
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(thumbBytes, 0, thumbBytes.size, bounds)
+      if (minOf(bounds.outWidth, bounds.outHeight) < 120) return null
+      thumbBytes
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  /**
    * A thumbnail whose long edge is at most ~2x [size] at decode time, then
    * scaled to [size]. Returns null on failure — the caller rejects the open
    * rather than falling back to the full-resolution original.
    */
-  private fun generateThumbnail(id: Long, size: Int): Bitmap? {
+  private fun generateThumbnail(id: Long, size: Int, isVideo: Boolean): Bitmap? {
     val resolver = context?.contentResolver ?: return null
     val imageUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
     val videoUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      try {
-        resolver.loadThumbnail(imageUri, Size(size, size), null)?.let { return it }
-      } catch (_: Throwable) {
-        // fall through
+      if (!isVideo) {
+        try {
+          resolver.loadThumbnail(imageUri, Size(size, size), null)?.let { return it }
+        } catch (_: Throwable) {
+          // fall through
+        }
       }
       try {
         resolver.loadThumbnail(videoUri, Size(size, size), null)?.let { return it }
@@ -159,14 +203,16 @@ class GalleryThumbnailProvider : ContentProvider() {
         // fall through to manual decode
       }
     } else {
-      try {
-        @Suppress("DEPRECATION")
-        val legacy =
-            MediaStore.Images.Thumbnails.getThumbnail(
-                resolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
-        legacy?.let { return it }
-      } catch (_: Throwable) {
-        // fall through
+      if (!isVideo) {
+        try {
+          @Suppress("DEPRECATION")
+          val legacy =
+              MediaStore.Images.Thumbnails.getThumbnail(
+                  resolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
+          legacy?.let { return it }
+        } catch (_: Throwable) {
+          // fall through
+        }
       }
       try {
         @Suppress("DEPRECATION")
@@ -185,7 +231,7 @@ class GalleryThumbnailProvider : ContentProvider() {
     return try {
       val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       resolver.openInputStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-      if (bounds.outWidth <= 0) return null
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
       var sample = 1
       while (maxOf(bounds.outWidth, bounds.outHeight) / sample > size * 2) sample *= 2
       val opts =

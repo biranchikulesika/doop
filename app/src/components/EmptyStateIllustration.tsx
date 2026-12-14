@@ -41,9 +41,9 @@ const VARIANT_ICON: Record<
 /**
  * Static empty-state badge reusing the app's existing icon set.
  */
-export function EmptyStateIllustration({ variant, size = 80 }: Props) {
+export function EmptyStateIllustration({ variant, size = 56 }: Props) {
   const Icon = VARIANT_ICON[variant];
-  const iconSize = Math.round(size * 0.44);
+  const iconSize = Math.round(size * 0.46);
 
   return (
     <View
@@ -66,6 +66,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.surface,
-    marginBottom: 16,
+    marginBottom: 12,
   },
 });

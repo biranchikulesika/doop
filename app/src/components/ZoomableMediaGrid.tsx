@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  Easing,
   PanResponder,
   Platform,
   StyleProp,
@@ -73,25 +74,57 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
   onMomentumScrollEnd,
   onPinchActiveChange,
 }: Props<T>) {
+  const [viewportWidth, setViewportWidth] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [isPinchingGrid, setIsPinchingGrid] = useState(false);
-  const pinchGridRef = useRef({ active: false, startDist: 0, wheelCooldown: 0, stepCooldown: 0 });
+  const pinchGridRef = useRef({
+    active: false,
+    prevDist: 0,
+    progress: 0, // -1..1 continuous progress toward next (-1) or prev (+1) column step
+    directionBackward: false,
+    focalY: 0,
+    wheelCooldown: 0,
+  });
   const pinchScale = useRef(new Animated.Value(1)).current;
+  const pinchTranslateY = useRef(new Animated.Value(0)).current;
+  const pinchCrossOpacity = useRef(new Animated.Value(1)).current;
 
-  const resetPinchScale = useCallback(() => {
-    Animated.spring(pinchScale, {
-      toValue: 1,
-      friction: 7,
-      tension: 120,
-      useNativeDriver: true,
-    }).start();
-  }, [pinchScale]);
+  const animatePinchSettle = useCallback(
+    (fromScale?: number, fromOpacity?: number) => {
+      if (fromScale !== undefined) pinchScale.setValue(fromScale);
+      if (fromOpacity !== undefined) pinchCrossOpacity.setValue(fromOpacity);
+      Animated.parallel([
+        Animated.spring(pinchScale, {
+          toValue: 1,
+          damping: 22,
+          stiffness: 240,
+          mass: 0.8,
+          useNativeDriver: true,
+        }),
+        Animated.spring(pinchTranslateY, {
+          toValue: 0,
+          damping: 22,
+          stiffness: 240,
+          mass: 0.8,
+          useNativeDriver: true,
+        }),
+        Animated.timing(pinchCrossOpacity, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start();
+    },
+    [pinchScale, pinchTranslateY, pinchCrossOpacity]
+  );
 
   const triggerStepZoom = useCallback(
-    (delta: -1 | 1) => {
+    (delta: -1 | 1, focalY?: number) => {
       const { offsets, headerTimestamps } = layoutRef.current;
-      if (offsets.length > 0 && currentScrollYRef.current > 20) {
-        const adj = Math.max(0, currentScrollYRef.current - contentTopPadding - headerHeight);
+      const anchorOffsetInView = focalY !== undefined ? focalY : Math.round(viewportHeightRef.current * 0.25);
+      if (offsets.length > 0 && currentScrollYRef.current + anchorOffsetInView > 20) {
+        const adj = Math.max(0, currentScrollYRef.current + anchorOffsetInView - contentTopPadding - headerHeight);
         let lo = 0;
         let hi = offsets.length - 1;
         while (lo < hi) {
@@ -103,15 +136,15 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
         pendingAnchorRef.current = {
           photoId: row?.photos?.[0]?.id,
           timestamp: headerTimestamps[lo] || row?.timestamp,
+          viewOffsetY: anchorOffsetInView,
         };
       } else {
         pendingAnchorRef.current = null;
       }
       onStepZoom(delta);
-      pinchScale.setValue(delta < 0 ? 0.94 : 1.06);
-      resetPinchScale();
+      animatePinchSettle(delta < 0 ? 0.92 : 1.08, 0.72);
     },
-    [sections, contentTopPadding, headerHeight, onStepZoom, pinchScale, resetPinchScale]
+    [sections, contentTopPadding, headerHeight, onStepZoom, animatePinchSettle]
   );
 
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -121,7 +154,7 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
   const scrubberOpacity = useRef(new Animated.Value(0)).current;
   const isScrubbingRef = useRef(false);
   const currentScrollYRef = useRef(0);
-  const pendingAnchorRef = useRef<{ photoId?: number; timestamp?: number } | null>(null);
+  const pendingAnchorRef = useRef<{ photoId?: number; timestamp?: number; viewOffsetY?: number } | null>(null);
   const currentScrubberYRef = useRef(0);
   const startScrubberYRef = useRef(0);
   const lastScrubberDateRef = useRef('');
@@ -227,7 +260,10 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
       }
     }
     if (targetIndex >= 0 && targetIndex < layout.offsets.length) {
-      const targetOffset = Math.max(0, layout.offsets[targetIndex] + contentTopPadding + headerHeight - 8);
+      const targetOffset = Math.max(
+        0,
+        layout.offsets[targetIndex] + contentTopPadding + headerHeight - (anchor.viewOffsetY ?? 8)
+      );
       requestAnimationFrame(() => {
         listRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
         currentScrollYRef.current = targetOffset;
@@ -381,7 +417,8 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
     <View
       style={styles.container}
       onLayout={e => {
-        const h = e.nativeEvent.layout.height;
+        const { width: w, height: h } = e.nativeEvent.layout;
+        if (w > 0 && w !== viewportWidth) setViewportWidth(w);
         if (h > 0 && h !== viewportHeight) setViewportHeight(h);
       }}
       onStartShouldSetResponderCapture={e => {
@@ -401,11 +438,15 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
       onTouchStart={e => {
         const t = e.nativeEvent.touches;
         if (t && t.length === 2) {
+          const d = Math.hypot(t[1].pageX - t[0].pageX, t[1].pageY - t[0].pageY);
+          const y0 = t[0].locationY ?? t[0].pageY ?? 0;
+          const y1 = t[1].locationY ?? t[1].pageY ?? 0;
+          const focalY = Number.isFinite(y0 + y1) ? (y0 + y1) * 0.5 : 0;
           pinchGridRef.current.active = true;
-          pinchGridRef.current.startDist = Math.hypot(
-            t[1].pageX - t[0].pageX,
-            t[1].pageY - t[0].pageY
-          );
+          pinchGridRef.current.prevDist = d;
+          pinchGridRef.current.progress = 0;
+          pinchGridRef.current.directionBackward = false;
+          pinchGridRef.current.focalY = focalY;
           setIsPinchingGrid(true);
           onPinchActiveChange?.(true);
         }
@@ -414,43 +455,81 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
         const t = e.nativeEvent.touches;
         if (!t || t.length < 2) return;
         const d = Math.hypot(t[1].pageX - t[0].pageX, t[1].pageY - t[0].pageY);
-        if (!pinchGridRef.current.active || pinchGridRef.current.startDist <= 0) {
+        const y0 = t[0].locationY ?? t[0].pageY ?? 0;
+        const y1 = t[1].locationY ?? t[1].pageY ?? 0;
+        const focalY = Number.isFinite(y0 + y1) ? (y0 + y1) * 0.5 : pinchGridRef.current.focalY;
+        if (!pinchGridRef.current.active || pinchGridRef.current.prevDist <= 0) {
           pinchGridRef.current.active = true;
-          pinchGridRef.current.startDist = d;
+          pinchGridRef.current.prevDist = d;
+          pinchGridRef.current.progress = 0;
+          pinchGridRef.current.directionBackward = false;
+          pinchGridRef.current.focalY = focalY;
           setIsPinchingGrid(true);
           return;
         }
-        const ratio = d / pinchGridRef.current.startDist;
-        const preview = Math.max(0.9, Math.min(1.1, ratio));
-        pinchScale.setValue(preview);
 
-        const now = Date.now();
-        if (now - pinchGridRef.current.stepCooldown < 320) return;
+        // Mirror Samsung Gallery MultiDepthPinchAnimationHandler.updateNextProgress:
+        // normalize finger span delta by (listWidth / 2.5), clamped per frame to [-0.2, 0.2].
+        const normSpan = Math.max(120, (viewportWidth || 360) / 2.5);
+        const deltaProgress = Math.max(-0.2, Math.min(0.2, (d - pinchGridRef.current.prevDist) / normSpan));
+        pinchGridRef.current.prevDist = d;
+        pinchGridRef.current.focalY = focalY;
 
-        if (ratio > 1.16) {
-          pinchGridRef.current.stepCooldown = now;
-          pinchGridRef.current.startDist = d;
-          triggerStepZoom(-1);
-        } else if (ratio < 0.86) {
-          pinchGridRef.current.stepCooldown = now;
-          pinchGridRef.current.startDist = d;
-          triggerStepZoom(1);
+        const prevProgress = pinchGridRef.current.progress;
+        let nextProgress = prevProgress + deltaProgress;
+        pinchGridRef.current.directionBackward =
+          prevProgress > 0 ? nextProgress < prevProgress : nextProgress > prevProgress;
+
+        // Crossing +/- 1.0 commits a column step and carries over fractional remainder
+        // so continuous pinches glide across multiple column depths without lifting fingers.
+        if (nextProgress >= 1) {
+          nextProgress -= 1;
+          pinchGridRef.current.progress = nextProgress;
+          triggerStepZoom(-1, focalY);
+          return;
         }
+        if (nextProgress <= -1) {
+          nextProgress += 1;
+          pinchGridRef.current.progress = nextProgress;
+          triggerStepZoom(1, focalY);
+          return;
+        }
+
+        pinchGridRef.current.progress = nextProgress;
+        const absP = Math.abs(nextProgress);
+        const targetScale = 1 + nextProgress * 0.14;
+        const viewH = viewportHeight || 640;
+        const focalShift = (focalY - viewH * 0.5) * (1 - targetScale);
+        pinchScale.setValue(targetScale);
+        pinchTranslateY.setValue(focalShift);
+        pinchCrossOpacity.setValue(1 - absP * 0.26);
       }}
       onTouchEnd={e => {
         if ((!e.nativeEvent.touches || e.nativeEvent.touches.length < 2) && pinchGridRef.current.active) {
+          const { progress, directionBackward, focalY } = pinchGridRef.current;
+          const absP = Math.abs(progress);
           pinchGridRef.current.active = false;
+          pinchGridRef.current.progress = 0;
           setIsPinchingGrid(false);
           onPinchActiveChange?.(false);
-          resetPinchScale();
+
+          // Mirror MultiDepthPinchAnimationHandler.needRecoverColumn:
+          // commit if >= 0.2 forward (or >= 0.8 even when reversing); otherwise snap back.
+          const shouldRecover = absP < 0.2 || (directionBackward && absP < 0.8);
+          if (shouldRecover) {
+            animatePinchSettle();
+          } else {
+            triggerStepZoom(progress > 0 ? -1 : 1, focalY);
+          }
         }
       }}
       onTouchCancel={() => {
         if (pinchGridRef.current.active) {
           pinchGridRef.current.active = false;
+          pinchGridRef.current.progress = 0;
           setIsPinchingGrid(false);
           onPinchActiveChange?.(false);
-          resetPinchScale();
+          animatePinchSettle();
         }
       }}
       {...(Platform.OS === 'web'
@@ -459,7 +538,7 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
               if (!e?.ctrlKey) return;
               e.preventDefault?.();
               const now = Date.now();
-              if (now - pinchGridRef.current.wheelCooldown < 280) return;
+              if (now - pinchGridRef.current.wheelCooldown < 240) return;
               if (Math.abs(e.deltaY) < 4) return;
               pinchGridRef.current.wheelCooldown = now;
               triggerStepZoom(e.deltaY < 0 ? -1 : 1);
@@ -467,7 +546,13 @@ export function ZoomableMediaGrid<T extends GridSectionLike>({
           } as any)
         : {})}
     >
-      <Animated.View style={{ flex: 1, opacity: gridPinchOpacity, transform: [{ scale: pinchScale }] }}>
+      <Animated.View
+        style={{
+          flex: 1,
+          opacity: Animated.multiply(gridPinchOpacity, pinchCrossOpacity),
+          transform: [{ translateY: pinchTranslateY }, { scale: pinchScale }],
+        }}
+      >
         <Animated.FlatList<T>
           ref={listRef}
           data={sections as any}

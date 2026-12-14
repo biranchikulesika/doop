@@ -26,6 +26,7 @@ reports/
 .env.*
 *.keystore
 *.jks
+keystore.properties
 
 # Python
 __pycache__/
