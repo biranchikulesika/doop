@@ -87,6 +87,7 @@ import {
   IconSettings,
   IconMoreVertical,
 } from './src/components/Icons';
+import { EmptyStateIllustration } from './src/components/EmptyStateIllustration';
 
 type MainTab = 'pictures' | 'people' | 'albums';
 
@@ -2635,6 +2636,7 @@ function GalleryMain() {
                   </>
                 ) : (
                   <>
+                    <EmptyStateIllustration variant={searchQuery ? 'search' : 'pictures'} />
                     <Text style={styles.emptyTitle}>
                       {searchQuery ? 'No Matching Photos' : 'No Photos'}
                     </Text>
@@ -2796,15 +2798,20 @@ function GalleryMain() {
                   </>
                 ) : searchQuery ? (
                   <>
+                    <EmptyStateIllustration variant="search" />
                     <Text style={styles.emptyTitle}>No Results</Text>
                     <Text style={styles.emptySubtitle}>
                       Try searching for a different name.
                     </Text>
                   </>
                 ) : (
-                  <Text style={styles.emptySubtitle}>
-                    Moments with friends and family will gather here automatically.
-                  </Text>
+                  <>
+                    <EmptyStateIllustration variant="people" />
+                    <Text style={styles.emptyTitle}>No People Yet</Text>
+                    <Text style={styles.emptySubtitle}>
+                      Moments with friends and family will gather here automatically.
+                    </Text>
+                  </>
                 )}
               </View>
             }
@@ -2820,7 +2827,15 @@ function GalleryMain() {
             overScrollMode="always"
             showsVerticalScrollIndicator={false}
           >
-            {albumsContent && (
+            {albumsContent && albumsContent.items.length === 0 ? (
+              <View style={styles.emptyContainer}>
+                <EmptyStateIllustration variant="albums" />
+                <Text style={styles.emptyTitle}>No Albums</Text>
+                <Text style={styles.emptySubtitle}>
+                  Your albums and smart collections will appear here.
+                </Text>
+              </View>
+            ) : albumsContent && (
               <View style={styles.albumsRow}>
                 {albumsContent.items.map(album => {
                   const albumIcon = (size: number, color: string) =>
@@ -3174,8 +3189,12 @@ function GalleryMain() {
               {/* Recent searches list (unwrapped, plain query text) */}
               <View style={styles.recentSearchesContainer}>
                 {recentSearches.length === 0 ? (
-                  <View style={styles.recentEmptyContainer}>
-                    <Text style={styles.recentEmptyText}>No recent searches</Text>
+                  <View style={styles.emptyContainer}>
+                    <EmptyStateIllustration variant="search" size={88} />
+                    <Text style={styles.emptyTitle}>No Recent Searches</Text>
+                    <Text style={styles.emptySubtitle}>
+                      Search by name, place, expression, or date.
+                    </Text>
                   </View>
                 ) : (
                   recentSearches.map((term, index) => {
@@ -3269,6 +3288,7 @@ function GalleryMain() {
                 ListEmptyComponent={
                   filteredPeople.length === 0 ? (
                     <View style={styles.emptyContainer}>
+                      <EmptyStateIllustration variant="search" />
                       <Text style={styles.emptyTitle}>No Matching Results</Text>
                       <Text style={styles.emptySubtitle}>
                         No photos or people found matching "{searchQuery}".
@@ -3459,6 +3479,15 @@ function GalleryMain() {
               onMomentumScrollBegin={handlePicturesScrollStart}
               onScrollEndDrag={handlePicturesScrollEnd}
               onMomentumScrollEnd={handlePicturesScrollEnd}
+              ListEmptyComponent={
+                <View style={styles.emptyContainer}>
+                  <EmptyStateIllustration variant="people" />
+                  <Text style={styles.emptyTitle}>No Items</Text>
+                  <Text style={styles.emptySubtitle}>
+                    Photos and videos for this person will appear here.
+                  </Text>
+                </View>
+              }
               ListHeaderComponent={
                 <View
                   style={styles.creatureHeaderWrap}
@@ -3729,6 +3758,42 @@ function GalleryMain() {
               onMomentumScrollBegin={handlePicturesScrollStart}
               onScrollEndDrag={handlePicturesScrollEnd}
               onMomentumScrollEnd={handlePicturesScrollEnd}
+              ListEmptyComponent={(() => {
+                const albumEmptyConfig: Record<string, { variant: 'favorites' | 'videos' | 'pictures' | 'albums'; title: string; subtitle: string }> = {
+                  'menu:favorites': {
+                    variant: 'favorites',
+                    title: 'No Favorites Yet',
+                    subtitle: 'Tap the heart on photos or people to keep them here.',
+                  },
+                  'menu:videos': {
+                    variant: 'videos',
+                    title: 'No Videos',
+                    subtitle: 'Videos in your library will appear here.',
+                  },
+                  'menu:recent': {
+                    variant: 'pictures',
+                    title: 'No Recent Items',
+                    subtitle: 'Recently added photos and videos will show up here.',
+                  },
+                  'menu:suggestions': {
+                    variant: 'pictures',
+                    title: 'No Suggestions Yet',
+                    subtitle: 'Highlighted moments will appear here once your library is indexed.',
+                  },
+                };
+                const cfg = albumEmptyConfig[selectedAlbum.id] ?? {
+                  variant: 'albums' as const,
+                  title: 'Empty Album',
+                  subtitle: 'No photos or videos in this album yet.',
+                };
+                return (
+                  <View style={styles.emptyContainer}>
+                    <EmptyStateIllustration variant={cfg.variant} />
+                    <Text style={styles.emptyTitle}>{cfg.title}</Text>
+                    <Text style={styles.emptySubtitle}>{cfg.subtitle}</Text>
+                  </View>
+                );
+              })()}
             />
           </Animated.View>
 
@@ -3788,6 +3853,7 @@ function GalleryMain() {
 
           {trashedPhotos.length === 0 ? (
             <View style={styles.emptyContainer}>
+              <EmptyStateIllustration variant="trash" />
               <Text style={styles.emptyTitle}>Recycle bin is empty</Text>
               <Text style={styles.emptySubtitle}>
                 Deleted photos and videos will appear here.
@@ -4533,7 +4599,7 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     paddingHorizontal: 10,
     backgroundColor: colors.surfaceGlassHeavy,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     borderRadius: radii.sheet,
     overflow: 'hidden',
@@ -4778,7 +4844,7 @@ const styles = StyleSheet.create({
     height: 48,
     borderRadius: 24,
     backgroundColor: colors.surface,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     flexDirection: 'row',
     alignItems: 'center',
@@ -4939,8 +5005,7 @@ const styles = StyleSheet.create({
     height: 66,
     borderRadius: 33,
     padding: 2,
-    borderWidth: 3,
-    borderColor: colors.accent,
+    borderWidth: 0,
     justifyContent: 'center',
     alignItems: 'center',
     marginBottom: 6,
@@ -4954,8 +5019,7 @@ const styles = StyleSheet.create({
     width: 58,
     height: 58,
     borderRadius: 29,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
+    borderWidth: 0,
     alignSelf: 'center',
   },
   favoriteName: {
@@ -4979,7 +5043,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.lg,
     overflow: 'hidden',
     backgroundColor: colors.surface,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     position: 'relative',
     alignItems: 'center',
@@ -5147,7 +5211,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.lg,
     overflow: 'hidden',
     backgroundColor: colors.surface,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     position: 'relative',
   },
@@ -5306,7 +5370,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 16,
     backgroundColor: 'rgba(26,26,30,0.92)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
   },
   personOverflowItem: {
@@ -5331,7 +5395,7 @@ const styles = StyleSheet.create({
     maxHeight: '72%',
     borderRadius: 24,
     backgroundColor: 'rgba(24,24,28,0.96)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
     paddingTop: 18,
     paddingBottom: 8,
@@ -5365,7 +5429,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     borderRadius: radii.pill,
     backgroundColor: 'rgba(24,24,28,0.92)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
   },
   personSelectHint: {
@@ -5378,7 +5442,7 @@ const styles = StyleSheet.create({
     height: 40,
     borderRadius: 20,
     backgroundColor: 'rgba(20,20,22,0.52)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
     alignItems: 'center',
     justifyContent: 'center',
@@ -5390,7 +5454,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     borderRadius: 20,
     backgroundColor: 'rgba(20,20,22,0.52)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
   },
   floatingToolbarIconBtn: {
@@ -5531,7 +5595,7 @@ const styles = StyleSheet.create({
     marginTop: 14,
     borderRadius: 18,
     backgroundColor: colors.surface,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     overflow: 'hidden',
   },
@@ -5581,7 +5645,7 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: radii.pill,
     backgroundColor: 'rgba(255,255,255,0.1)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.borderStrong,
   },
   samsungAddNamePillText: {
@@ -5784,7 +5848,7 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
     backgroundColor: colors.overlaySubtle,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     overflow: 'hidden',
   },
@@ -5842,7 +5906,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surfaceGlass,
     borderRadius: 16,
     padding: 14,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.surfaceInset,
     alignItems: 'center',
   },
@@ -5859,7 +5923,7 @@ const styles = StyleSheet.create({
     right: 20,
     bottom: 120,
     backgroundColor: colors.surface,
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: colors.border,
     borderRadius: 20,
     overflow: 'hidden',
@@ -5940,7 +6004,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     borderRadius: radii.pill,
     backgroundColor: 'rgba(24,24,28,0.92)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
   },
   multiSelectBarBtn: {
@@ -5966,7 +6030,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 18,
     backgroundColor: 'rgba(26,26,30,0.95)',
-    borderWidth: 1,
+    borderWidth: 0,
     borderColor: 'rgba(255,255,255,0.14)',
   },
   settingsFullPageRoot: {
