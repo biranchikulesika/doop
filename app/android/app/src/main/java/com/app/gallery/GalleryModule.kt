@@ -261,7 +261,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
                 MediaRow(
                     id = id,
                     uri = uriFor(id.toDouble()).toString(),
-                    thumbUri = "content://com.app.gallery.thumb/$id",
+                    thumbUri = "content://${GalleryThumbnailProvider.AUTHORITY}/$id",
                     width = cursor.getInt(wCol),
                     height = cursor.getInt(hCol),
                     dateTaken = dateTaken,
@@ -305,7 +305,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
                   MediaRow(
                       id = id,
                       uri = videoUriFor(id.toDouble()).toString(),
-                      thumbUri = "content://com.app.gallery.thumb/$id",
+                      thumbUri = "content://${GalleryThumbnailProvider.AUTHORITY}/$id?t=v",
                       width = cursor.getInt(wCol),
                       height = cursor.getInt(hCol),
                       dateTaken = dateTaken,
@@ -1376,14 +1376,16 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
             val m = Arguments.createMap()
             m.putDouble("id", msId.toDouble())
             m.putString("uri", c.getString(1))
-            m.putString("thumbUri", "content://com.app.gallery.thumb/$msId?mod=$modS")
+            val mediaType = c.getString(8)
+            val suffix = if (mediaType == "video") "&t=v" else ""
+            m.putString("thumbUri", "content://${GalleryThumbnailProvider.AUTHORITY}/$msId?mod=$modS$suffix")
             if (!c.isNull(2)) m.putString("location", c.getString(2))
             m.putInt("width", c.getInt(3))
             m.putInt("height", c.getInt(4))
             val dur = c.getLong(5)
             if (dur > 0L) m.putDouble("durationMs", dur.toDouble())
             m.putDouble("dateTaken", c.getLong(6).toDouble())
-            m.putString("mediaType", c.getString(8))
+            m.putString("mediaType", mediaType)
             arr.pushMap(m)
           }
           val out = Arguments.createMap()
