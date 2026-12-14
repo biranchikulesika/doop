@@ -252,4 +252,51 @@ export const GalleryNative = {
     batteryPct: number;
     isCharging: boolean;
   }> => required(Gallery, 'Gallery').getDeviceHealth(),
+
+  trashMedia: (ids: number[], isTrashed: boolean): Promise<boolean> =>
+    required(Gallery, 'Gallery').trashMedia(ids, isTrashed),
+
+  extractVideoFrames: (
+    id: number,
+    fps?: number,
+    maxFrames?: number,
+    maxDim?: number
+  ): Promise<Array<{ timestampMs: number; width: number; height: number; rgbaBase64: string }>> =>
+    required(Gallery, 'Gallery').extractVideoFrames(id, fps ?? 1, maxFrames ?? 60, maxDim ?? 640),
+
+  getPetsFromDb: (): Promise<any[]> =>
+    required(Gallery, 'Gallery').getPetsFromDb(),
+
+  savePetObservationsDb: (id: number, detectionsJson: string): Promise<boolean> =>
+    required(Gallery, 'Gallery').savePetObservationsDb(id, detectionsJson),
+
+  extractTextFromMedia: (id: number): Promise<string> =>
+    required(Gallery, 'Gallery').extractTextFromMedia(id),
+
+  searchOcrDb: (query: string): Promise<number[]> =>
+    required(Gallery, 'Gallery').searchOcrDb(query),
+
+  saveObservationDb: (
+    id: number,
+    obsType: string,
+    modelId: string,
+    label: string,
+    confidence: number
+  ): Promise<boolean> =>
+    required(Gallery, 'Gallery').saveObservationDb(id, obsType, modelId, label, confidence),
+
+  searchObservationsDb: (query: string): Promise<number[]> =>
+    required(Gallery, 'Gallery').searchObservationsDb(query),
+
+  computeDHashDb: (id: number): Promise<string> =>
+    required(Gallery, 'Gallery').computeDHashDb(id),
+
+  getDuplicateGroupsDb: (): Promise<Array<{ dhash: string; mediaIds: number[] }>> =>
+    required(Gallery, 'Gallery').getDuplicateGroupsDb(),
+
+  buildEventCollectionsDb: (): Promise<number> =>
+    required(Gallery, 'Gallery').buildEventCollectionsDb(),
+
+  getCollectionsDb: (): Promise<Array<{ id: number; title: string; startMs: number; endMs: number; mediaIds: number[] }>> =>
+    required(Gallery, 'Gallery').getCollectionsDb(),
 };

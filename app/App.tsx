@@ -31,7 +31,8 @@ import {
 
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { GalleryNative, type GalleryImage } from './src/native/gallery';
-import { facesIn, releaseSessions } from './src/ml/ort';
+import { facesIn, detectPets, detectExpression, detectScene, releaseSessions } from './src/ml/ort';
+import { parseSearchQuery } from './src/index/smartSearch';
 import { type ViewerFacePerson } from './src/components/MediaViewer';
 import { ZoomableMediaGrid } from './src/components/ZoomableMediaGrid';
 import {
@@ -79,6 +80,7 @@ import {
   IconDelete,
   IconShare,
   IconCopy,
+  IconPencil,
   IconSparkles,
   IconSettings,
   IconMoreVertical,
@@ -606,6 +608,7 @@ const GalleryMediaRow = React.memo(function GalleryMediaRow({
 type PersonGridCardProps = {
   item: Person;
   thumb?: string;
+  fallbackThumb?: string;
   cardWidth: number;
   cardHeight: number;
   onSelect: (p: Person, rect?: SharedRect | null) => void;
@@ -614,11 +617,14 @@ type PersonGridCardProps = {
 const PersonGridCard = React.memo(function PersonGridCard({
   item,
   thumb,
+  fallbackThumb,
   cardWidth,
   cardHeight,
   onSelect,
 }: PersonGridCardProps) {
   const cardRef = useRef<any>(null);
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const effectiveThumb = !thumbFailed && thumb ? thumb : fallbackThumb;
   return (
     <View style={[styles.personGridItem, { width: cardWidth }]}>
       <SharedElement name={`person-card-${item.id}`}>
@@ -631,8 +637,18 @@ const PersonGridCard = React.memo(function PersonGridCard({
             onSelect(item, rect);
           }}
         >
-          {thumb ? (
-            <Image source={{ uri: thumb }} style={styles.personAvatar} resizeMode="cover" fadeDuration={0} />
+          {effectiveThumb ? (
+            <Image
+              source={{ uri: effectiveThumb }}
+              style={styles.personAvatar}
+              resizeMode="cover"
+              fadeDuration={0}
+              onError={() => {
+                if (!thumbFailed && thumb && fallbackThumb && thumb !== fallbackThumb) {
+                  setThumbFailed(true);
+                }
+              }}
+            />
           ) : (
             <View style={[styles.personAvatar, styles.avatarPlaceholder]}>
               <Text style={[styles.avatarInitial, styles.personAvatarInitial]}>
@@ -671,6 +687,33 @@ function GalleryMain() {
   const searchOriginTabRef = useRef<MainTab>('pictures');
   const [state, setState] = useState<Persisted>({ images: [], labels: {} });
   const [dbPeople, setDbPeople] = useState<Person[] | null>(null);
+  const [petImageIds, setPetImageIds] = useState<number[]>([]);
+  const [eventCollections, setEventCollections] = useState<Array<{ id: number; title: string; mediaIds: number[] }>>([]);
+  const [duplicateMediaIds, setDuplicateMediaIds] = useState<number[]>([]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    GalleryNative.getPetsFromDb()
+      .then(rows => {
+        if (Array.isArray(rows) && rows.length > 0) {
+          setPetImageIds(Array.from(new Set(rows.map((r: any) => Number(r.imageId)).filter(Boolean))));
+        }
+      })
+      .catch(() => {});
+    GalleryNative.buildEventCollectionsDb()
+      .then(() => GalleryNative.getCollectionsDb())
+      .then(cols => {
+        if (Array.isArray(cols)) setEventCollections(cols);
+      })
+      .catch(() => {});
+    GalleryNative.getDuplicateGroupsDb()
+      .then(groups => {
+        if (Array.isArray(groups)) {
+          setDuplicateMediaIds(Array.from(new Set(groups.flatMap(g => g.mediaIds || []))));
+        }
+      })
+      .catch(() => {});
+  }, []);
   const [galleryPhotos, setGalleryPhotos] = useState<GalleryImage[]>([]);
 
   // Full-screen photo viewer (SCREEN 3): the list being browsed + position.
@@ -706,6 +749,38 @@ function GalleryMain() {
   // Search & Favorites
   const [isSearchActive, setIsSearchActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [obsMatchesByTerm, setObsMatchesByTerm] = useState<Record<string, Set<number>>>({});
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (Platform.OS !== 'android' || q.length < 2) {
+      setObsMatchesByTerm({});
+      return;
+    }
+    const { tokenGroups } = parseSearchQuery(q);
+    const uniqueTerms = Array.from(new Set(tokenGroups.flat())).filter(t => t.length >= 2);
+    if (uniqueTerms.length === 0) {
+      setObsMatchesByTerm({});
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      uniqueTerms.map(async term => {
+        const ids = await GalleryNative.searchObservationsDb(term).catch(() => []);
+        return [term, new Set(Array.isArray(ids) ? ids : [])] as const;
+      })
+    )
+      .then(entries => {
+        if (cancelled) return;
+        const next: Record<string, Set<number>> = {};
+        for (const [term, set] of entries) next[term] = set;
+        setObsMatchesByTerm(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [searchQuery]);
   const [favorites, setFavorites] = useState<Record<string, boolean>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
@@ -1143,8 +1218,63 @@ function GalleryMain() {
               setStatus({ kind: 'scanning', done: processed, total: processed + pendingBatch.length - i - 1 });
 
               try {
-                const { rgba, width, height } = await GalleryNative.decodeImage(g.id);
-                const faces = await facesIn(rgba, width, height);
+                let faces: Awaited<ReturnType<typeof facesIn>> = [];
+                if ((g as any).mediaType === 'video') {
+                  const frames = await GalleryNative.extractVideoFrames(g.id, 1, 60, 640);
+                  for (const frame of frames) {
+                    while (isScrollingRef.current && !stopIndexingRef.current) {
+                      await new Promise(r => setTimeout(r, 120));
+                    }
+                    if (stopIndexingRef.current) break;
+                    const bin = atob(frame.rgbaBase64);
+                    const rgba = new Uint8Array(bin.length);
+                    for (let k = 0; k < bin.length; k++) rgba[k] = bin.charCodeAt(k);
+                    const frameFaces = await facesIn(rgba, frame.width, frame.height);
+                    for (const ff of frameFaces) {
+                      // Deduplicate nearly identical face embeddings within the same video
+                      const isDup = faces.some(existing => {
+                        let dot = 0;
+                        for (let d = 0; d < ff.embedding.length; d++) {
+                          dot += ff.embedding[d] * existing.embedding[d];
+                        }
+                        return dot >= 0.85;
+                      });
+                      if (!isDup) faces.push(ff);
+                    }
+                    await new Promise(r => setTimeout(r, 16));
+                  }
+                } else {
+                  const { rgba, width, height } = await GalleryNative.decodeImage(g.id);
+                  faces = await facesIn(rgba, width, height);
+                  if (faces.length > 0) {
+                    const topFace = faces[0];
+                    const expr = await detectExpression(rgba, width, height, topFace.bbox).catch(() => null);
+                    if (expr) {
+                      await GalleryNative.saveObservationDb(g.id, 'expression', 'expr_v1', expr.label, expr.confidence).catch(() => {});
+                    }
+                  }
+                  if (faces.length === 0) {
+                    const pets = await detectPets(rgba, width, height);
+                    if (pets.length > 0) {
+                      await GalleryNative.savePetObservationsDb(g.id, JSON.stringify(pets)).catch(() => {});
+                      setPetImageIds(prev => (prev.includes(g.id) ? prev : [...prev, g.id]));
+                    } else {
+                      const ocrText = await GalleryNative.extractTextFromMedia(g.id).catch(() => '');
+                      if (ocrText && ocrText.length >= 20) {
+                        await GalleryNative.saveObservationDb(g.id, 'doc_type', 'scene_doc_v1', 'Documents', 0.85).catch(() => {});
+                      }
+                    }
+                    if ((g.uri || '').toLowerCase().includes('screenshot')) {
+                      await GalleryNative.saveObservationDb(g.id, 'scene', 'scene_doc_v1', 'Screenshots', 0.95).catch(() => {});
+                    } else {
+                      const scene = await detectScene(rgba, width, height).catch(() => null);
+                      if (scene) {
+                        await GalleryNative.saveObservationDb(g.id, 'scene', 'scene_doc_v1', scene.label, scene.confidence).catch(() => {});
+                      }
+                    }
+                    await GalleryNative.computeDHashDb(g.id).catch(() => '');
+                  }
+                }
                 await GalleryNative.saveFaceObservationsDb(
                   g.id,
                   faces.map(f => ({
@@ -1434,8 +1564,9 @@ function GalleryMain() {
     const subscription = AppState.addEventListener('change', nextAppState => {
       if (nextAppState === 'active') {
         stopIndexingRef.current = false;
-        // Resume only completes a paused pass; it does not start a new one.
-        if (!isIndexingRunningRef.current && previewPhotos.length === 0) {
+        if (isIndexingRunningRef.current) {
+          resumeNeededRef.current = true;
+        } else if (previewPhotos.length === 0) {
           void startGentleIndexing();
         }
       } else if (nextAppState === 'background') {
@@ -1472,10 +1603,14 @@ function GalleryMain() {
     }
   }, [previewPhotos.length, startGentleIndexing]);
 
-  const allPeople = useMemo(
-    () => (Platform.OS === 'android' ? (dbPeople ?? []) : state ? people(state) : []),
-    [dbPeople, state],
-  );
+  const allPeople = useMemo(() => {
+    const base = Platform.OS === 'android' ? (dbPeople ?? []) : state ? people(state) : [];
+    if (trashedPhotos.length === 0) return base;
+    const trashedSet = new Set(trashedPhotos.map(p => p.id));
+    return base
+      .map(p => ({ ...p, photos: p.photos.filter(ph => !trashedSet.has(ph.imageId)) }))
+      .filter(p => p.photos.length > 0);
+  }, [dbPeople, state, trashedPhotos]);
 
   // Load avatar thumbnails gently without clogging the JS bridge or freezing UI
   useEffect(() => {
@@ -1493,23 +1628,31 @@ function GalleryMain() {
         if (thumbsRef.current[p.id]) continue;
         const anchor = p.photos.find(ph => `${ph.imageId}:${ph.faceIndex}` === p.id) ?? p.photos[0];
         if (!anchor) continue;
-        try {
-          // Crop face from a higher-res source and save at 480px so 3:4 people cards stay crisp.
-          const uri = await GalleryNative.cropThumbnail(anchor.imageId, pad(anchor.bbox), 480);
-          if (uri) {
-            thumbsRef.current[p.id] = uri;
-            pendingBatch[p.id] = uri;
-            if (Object.keys(pendingBatch).length >= 4) {
-              const toFlush = { ...pendingBatch };
-              setThumbs(prev => ({ ...prev, ...toFlush }));
-              Object.keys(pendingBatch).forEach(k => delete pendingBatch[k]);
-              GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
-            }
+        const candidates = [anchor, ...p.photos.filter(ph => ph !== anchor).slice(0, 2)];
+        let uri: string | null = null;
+        for (const cand of candidates) {
+          try {
+            uri = await GalleryNative.cropThumbnail(cand.imageId, pad(cand.bbox), 480);
+            if (uri) break;
+          } catch {
+            // Try next candidate
           }
-          await new Promise(r => setTimeout(r, 8));
-        } catch (e) {
-          console.warn('Thumbnail failed', e);
         }
+        if (!uri) {
+          const meta = photoMetaMap.get(anchor.imageId);
+          uri = meta?.thumbUri || meta?.uri || null;
+        }
+        if (uri) {
+          thumbsRef.current[p.id] = uri;
+          pendingBatch[p.id] = uri;
+          if (Object.keys(pendingBatch).length >= 4) {
+            const toFlush = { ...pendingBatch };
+            setThumbs(prev => ({ ...prev, ...toFlush }));
+            Object.keys(pendingBatch).forEach(k => delete pendingBatch[k]);
+            GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
+          }
+        }
+        await new Promise(r => setTimeout(r, 8));
       }
       if (Object.keys(pendingBatch).length > 0) {
         const toFlush = { ...pendingBatch };
@@ -1521,6 +1664,7 @@ function GalleryMain() {
     return () => {
       cancelled = true;
     };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allPeople]);
 
   // Synchronize selectedPerson if new photos/names are indexed in the background
@@ -1550,6 +1694,7 @@ function GalleryMain() {
       }
     }
     return map;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allPeople]);
 
   const filteredPeople = useMemo(() => {
@@ -1623,6 +1768,48 @@ function GalleryMain() {
     }
 
     const items: AlbumItem[] = [];
+    if (duplicateMediaIds.length > 0) {
+      const dupSet = new Set(duplicateMediaIds);
+      const dupPhotos = allDisplayImages.filter(img => dupSet.has(img.id));
+      if (dupPhotos.length > 0) {
+        items.push({
+          id: 'duplicates',
+          title: 'Duplicates',
+          count: dupPhotos.length,
+          iconType: 'scenery',
+          cover: coverUri(dupPhotos[0]),
+          photos: dupPhotos,
+        });
+      }
+    }
+    for (const col of eventCollections.slice(0, 5)) {
+      const colSet = new Set(col.mediaIds);
+      const colPhotos = allDisplayImages.filter(img => colSet.has(img.id));
+      if (colPhotos.length >= 4) {
+        items.push({
+          id: `event:${col.id}`,
+          title: col.title,
+          count: colPhotos.length,
+          iconType: 'scenery',
+          cover: coverUri(colPhotos[0]),
+          photos: colPhotos,
+        });
+      }
+    }
+    if (petImageIds.length > 0) {
+      const petSet = new Set(petImageIds);
+      const petPhotos = allDisplayImages.filter(img => petSet.has(img.id));
+      if (petPhotos.length > 0) {
+        items.push({
+          id: 'animals',
+          title: 'Animals',
+          count: petPhotos.length,
+          iconType: 'scenery',
+          cover: coverUri(petPhotos[0]),
+          photos: petPhotos,
+        });
+      }
+    }
     const cameraPhotos = bucketMap.get('Camera');
     if (cameraPhotos && cameraPhotos.length > 0) {
       items.push({
@@ -1670,7 +1857,7 @@ function GalleryMain() {
     }
 
     return { items, allDisplayImages, groupPhotos, soloPhotos, favPhotos, otherPhotos };
-  }, [state, galleryPhotos, allPeople, favorites, photoFavorites, trashedIds]);
+  }, [state, galleryPhotos, allPeople, favorites, photoFavorites, trashedIds, petImageIds, eventCollections, duplicateMediaIds]);
 
   const filteredPictures = useMemo<
     | MediaItem[]
@@ -1700,19 +1887,59 @@ function GalleryMain() {
         .sort((a, b) => ((b as MediaItem).dateTaken ?? 0) - ((a as MediaItem).dateTaken ?? 0))
         .slice(0, 120);
     }
-    const byName = list.filter(item => {
-      const names = photoIdToNames.get(item.id) || [];
-      if (names.some(n => n.toLowerCase().includes(q))) return true;
-      const loc = ((item as MediaItem).location || '').toLowerCase();
-      return loc.length > 0 && loc.includes(q);
-    });
-    if (byName.length > 0) return byName;
+    if (q === 'favorites' || q === 'favorite') {
+      return list.filter(item => Boolean(favorites[String(item.id)]));
+    }
+    if (q === 'camera') {
+      return list.filter(item => {
+        const m = item as MediaItem;
+        return (m.uri || '').toLowerCase().includes('dcim/camera');
+      });
+    }
+    if (q === 'group photos' || q === 'portraits' || q === 'scenery') {
+      const faceCountByImage = new Map<number, number>();
+      for (const p of allPeople) {
+        for (const ph of p.photos) {
+          faceCountByImage.set(ph.imageId, (faceCountByImage.get(ph.imageId) || 0) + 1);
+        }
+      }
+      if (q === 'group photos') {
+        return list.filter(item => (faceCountByImage.get(item.id) || 0) >= 2);
+      }
+      if (q === 'portraits') {
+        return list.filter(item => (faceCountByImage.get(item.id) || 0) === 1);
+      }
+      return list.filter(item => (faceCountByImage.get(item.id) || 0) === 0);
+    }
+    const { dateRange, tokenGroups } = parseSearchQuery(q);
+    if (dateRange || tokenGroups.length > 0) {
+      const multiMatches = list.filter(item => {
+        const m = item as MediaItem;
+        if (dateRange) {
+          const dt = m.dateTaken ?? 0;
+          if (dt < dateRange.startMs || dt > dateRange.endMs) return false;
+        }
+        const names = photoIdToNames.get(item.id) || [];
+        const loc = (m.location || '').toLowerCase();
+        for (const group of tokenGroups) {
+          const groupMatched = group.some(term => {
+            if (names.some(n => n.toLowerCase().includes(term))) return true;
+            if (loc.length > 0 && loc.includes(term)) return true;
+            const obsSet = obsMatchesByTerm[term];
+            return Boolean(obsSet && obsSet.has(item.id));
+          });
+          if (!groupMatched) return false;
+        }
+        return true;
+      });
+      if (multiMatches.length > 0) return multiMatches;
+    }
     const matchingAlbum = albumsContent?.items.find(
       a => a.title.toLowerCase().includes(q) || a.id.toLowerCase().includes(q)
     );
     if (matchingAlbum) return matchingAlbum;
     return null;
-  }, [galleryPhotos, state, searchQuery, photoIdToNames, albumsContent, allPeople]);
+  }, [galleryPhotos, state, searchQuery, photoIdToNames, albumsContent, allPeople, favorites, obsMatchesByTerm]);
 
   const suggestedTerms = useMemo(() => {
     const suggestions: string[] = [];
@@ -1725,6 +1952,7 @@ function GalleryMain() {
       if (!suggestions.includes(c)) suggestions.push(c);
     });
     return suggestions.slice(0, 8);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allPeople]);
 
   const getSuggestionIcon = useCallback(
@@ -1753,6 +1981,59 @@ function GalleryMain() {
     [allPeople, thumbs]
   );
 
+  const [coverPickerPerson, setCoverPickerPerson] = useState<Person | null>(null);
+  const [coverPickerSelected, setCoverPickerSelected] = useState<string | null>(null);
+
+  const handleOpenCoverPicker = (p: Person) => {
+    setCoverPickerSelected(null);
+    setCoverPickerPerson(p);
+    // Lazily crop individual face thumbnails for the cover picker grid
+    (async () => {
+      const batch: Record<string, string> = {};
+      for (const ph of p.photos.slice(0, 32)) {
+        const k = `${ph.imageId}:${ph.faceIndex}`;
+        if (thumbsRef.current[k]) continue;
+        try {
+          const uri = await GalleryNative.cropThumbnail(ph.imageId, pad(ph.bbox), 240);
+          if (uri) {
+            thumbsRef.current[k] = uri;
+            batch[k] = uri;
+          }
+        } catch {
+          // Fallback handled by photoMetaMap in render
+        }
+      }
+      if (Object.keys(batch).length > 0) {
+        setThumbs(prev => ({ ...prev, ...batch }));
+      }
+    })();
+  };
+
+  const handleApplyCoverPicker = () => {
+    if (!coverPickerPerson) return;
+    const targetId = coverPickerPerson.id;
+    const chosenKey = coverPickerSelected;
+    if (!chosenKey) {
+      const autoPhoto = coverPickerPerson.photos[0];
+      const autoKey = autoPhoto ? `${autoPhoto.imageId}:${autoPhoto.faceIndex}` : null;
+      const autoMeta = autoPhoto ? photoMetaMap.get(autoPhoto.imageId) : undefined;
+      const autoUri = (autoKey && thumbs[autoKey]) || thumbs[targetId] || autoMeta?.thumbUri || autoMeta?.uri;
+      if (autoUri) {
+        setThumbs(prev => ({ ...prev, [targetId]: autoUri }));
+        setNameHeroUri(autoUri);
+      }
+    } else {
+      const imgId = Number(chosenKey.split(':')[0]);
+      const chosenMeta = photoMetaMap.get(imgId);
+      const chosenUri = thumbs[chosenKey] || chosenMeta?.thumbUri || chosenMeta?.uri;
+      if (chosenUri) {
+        setThumbs(prev => ({ ...prev, [targetId]: chosenUri }));
+        setNameHeroUri(chosenUri);
+      }
+    }
+    setCoverPickerPerson(null);
+  };
+
   const handleOpenRename = (p: Person) => {
     const currentName = p.name || '';
     nameDraftRef.current = currentName;
@@ -1771,7 +2052,7 @@ function GalleryMain() {
     if (!state || !editingPerson) return;
     const raw = typeof explicitText === 'string' ? explicitText : nameDraftRef.current;
     const trimmed = (raw || '').trim();
-    if (!trimmed || savingLabel) return;
+    if (savingLabel || (!trimmed && !editingPerson.name)) return;
 
     const targetPerson = editingPerson;
     const targetId = editingPerson.id;
@@ -2120,6 +2401,7 @@ function GalleryMain() {
         previewPhotos.find(p => p.id === photo.id) ||
         galleryPhotos.find(p => p.id === photo.id) ||
         photo;
+      GalleryNative.trashMedia([photo.id], true).catch(() => {});
       setTrashedPhotos(prev => {
         if (prev.some(p => p.id === full.id)) return prev;
         const next = [
@@ -2150,6 +2432,7 @@ function GalleryMain() {
   );
 
   const restoreFromTrash = useCallback((photo: MediaItem) => {
+    GalleryNative.trashMedia([photo.id], false).catch(() => {});
     setTrashedPhotos(prev => {
       const next = prev.filter(p => p.id !== photo.id);
       GalleryNative.writeText('trash_items.json', JSON.stringify(next)).catch(() => {});
@@ -2234,12 +2517,13 @@ function GalleryMain() {
       <PersonGridCard
         item={item}
         thumb={thumbs[item.id]}
+        fallbackThumb={photoMetaMap.get(item.photos[0]?.imageId)?.thumbUri || photoMetaMap.get(item.photos[0]?.imageId)?.uri}
         cardWidth={personCardWidth}
         cardHeight={personCardHeight}
         onSelect={openPersonWithMorph}
       />
     ),
-    [thumbs, personCardWidth, personCardHeight, openPersonWithMorph]
+    [thumbs, photoMetaMap, personCardWidth, personCardHeight, openPersonWithMorph]
   );
 
   const ambiguousPair = useMemo(
@@ -2629,8 +2913,8 @@ function GalleryMain() {
             >
               <View style={[styles.dockIconPill, activeMainTab === 'pictures' && !menuOpen && styles.dockIconPillActive]}>
                 <IconPictures
-                  size={20}
-                  color={activeMainTab === 'pictures' && !menuOpen ? colors.accent : colors.textMuted}
+                  size={24}
+                  color={activeMainTab === 'pictures' && !menuOpen ? colors.textPrimary : colors.textMuted}
                   filled={activeMainTab === 'pictures' && !menuOpen}
                 />
               </View>
@@ -2646,8 +2930,8 @@ function GalleryMain() {
             >
               <View style={[styles.dockIconPill, activeMainTab === 'people' && !menuOpen && styles.dockIconPillActive]}>
                 <IconPeople
-                  size={20}
-                  color={activeMainTab === 'people' && !menuOpen ? colors.accent : colors.textMuted}
+                  size={24}
+                  color={activeMainTab === 'people' && !menuOpen ? colors.textPrimary : colors.textMuted}
                   filled={activeMainTab === 'people' && !menuOpen}
                 />
               </View>
@@ -2663,8 +2947,8 @@ function GalleryMain() {
             >
               <View style={[styles.dockIconPill, activeMainTab === 'albums' && !menuOpen && styles.dockIconPillActive]}>
                 <IconAlbums
-                  size={20}
-                  color={activeMainTab === 'albums' && !menuOpen ? colors.accent : colors.textMuted}
+                  size={24}
+                  color={activeMainTab === 'albums' && !menuOpen ? colors.textPrimary : colors.textMuted}
                   filled={activeMainTab === 'albums' && !menuOpen}
                 />
               </View>
@@ -2685,8 +2969,8 @@ function GalleryMain() {
             >
               <View style={[styles.dockIconPill, menuOpen && styles.dockIconPillActive]}>
                 <IconMenu
-                  size={20}
-                  color={menuOpen ? colors.accent : colors.textMuted}
+                  size={24}
+                  color={menuOpen ? colors.textPrimary : colors.textMuted}
                   filled={menuOpen}
                 />
               </View>
@@ -3189,7 +3473,7 @@ function GalleryMain() {
                   <View
                     style={[
                       styles.creatureSlideshowCard,
-                      { height: Math.round(windowHeight / 3) },
+                      { height: Math.round(windowHeight * 0.5) },
                     ]}
                   >
                     {(() => {
@@ -3197,7 +3481,7 @@ function GalleryMain() {
                       for (const sec of selectedPersonSectionItems) {
                         if (sec.type !== 'row') continue;
                         for (const ph of sec.photos) {
-                          const u = ph.thumbUri || ph.uri;
+                          const u = ph.uri || ph.thumbUri;
                           if (u && !slideUris.includes(u)) slideUris.push(u);
                           if (slideUris.length >= 6) break;
                         }
@@ -3248,24 +3532,9 @@ function GalleryMain() {
                           style={[
                             styles.creatureSlideshowScrim,
                             {
-                              // @ts-ignore web progressive blur mask
-                              backdropFilter: 'blur(16px)',
-                              WebkitBackdropFilter: 'blur(16px)',
-                              maskImage:
-                                'linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 65%)',
-                              WebkitMaskImage:
-                                'linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 65%)',
-                            },
-                          ]}
-                        />
-                        <View
-                          pointerEvents="none"
-                          style={[
-                            styles.creatureSlideshowScrim,
-                            {
                               // @ts-ignore web CSS smooth gradient
                               backgroundImage:
-                                'linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.08) 22%, rgba(0,0,0,0.34) 48%, rgba(0,0,0,0.72) 74%, rgba(0,0,0,0.96) 92%, #000000 100%)',
+                                `linear-gradient(to bottom, rgba(1,1,2,0) 0%, rgba(1,1,2,0.08) 22%, rgba(1,1,2,0.34) 48%, rgba(1,1,2,0.72) 74%, rgba(1,1,2,0.96) 92%, ${colors.bg} 100%)`,
                             },
                           ]}
                         />
@@ -3275,7 +3544,7 @@ function GalleryMain() {
                         pointerEvents="none"
                         style={styles.creatureSlideshowScrim}
                         width="100%"
-                        height={115}
+                        height={116}
                         viewBox="0 0 100 100"
                         preserveAspectRatio="none"
                       >
@@ -3322,22 +3591,13 @@ function GalleryMain() {
                       <Text style={styles.creatureNameCardTitle} numberOfLines={1}>
                         {selectedPerson.name || 'Add name'}
                       </Text>
-                      {!selectedPerson.name ? (
-                        <Text style={styles.creatureNameCardSubtitle} numberOfLines={1}>
-                          Names help you find people in searches
-                        </Text>
-                      ) : null}
+                      <Text style={styles.creatureNameCardSubtitle} numberOfLines={1}>
+                        {selectedPerson.photos.length === 1
+                          ? '1 item'
+                          : `${selectedPerson.photos.length} items`}
+                      </Text>
                     </View>
                   </TouchableOpacity>
-
-                  {/* Item count bar */}
-                  <View style={styles.searchCountRow}>
-                    <Text style={styles.searchCountText}>
-                      {selectedPerson.photos.length === 1
-                        ? '1 item'
-                        : `${selectedPerson.photos.length} items`}
-                    </Text>
-                  </View>
                 </View>
               }
             />
@@ -3626,22 +3886,44 @@ function GalleryMain() {
             >
               {/* Samsung One UI top-weighted layout: face avatar, input, and Cancel/Save stay comfortably above the keyboard */}
               <View style={styles.nameScreenHeroWrap}>
-                {nameHeroUri ? (
-                  <Image
-                    source={{ uri: nameHeroUri }}
-                    style={styles.nameScreenHero}
-                    resizeMode="cover"
-                    fadeDuration={0}
-                  />
-                ) : (
-                  <View style={[styles.nameScreenHero, styles.avatarPlaceholder]}>
-                    <Text style={styles.nameScreenHeroInitial}>
-                      {editingPerson?.name
-                        ? editingPerson.name.charAt(0).toUpperCase()
-                        : '?'}
-                    </Text>
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => editingPerson && handleOpenCoverPicker(editingPerson)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Change cover image"
+                >
+                  {nameHeroUri ? (
+                    <Image
+                      source={{ uri: nameHeroUri }}
+                      style={styles.nameScreenHero}
+                      resizeMode="cover"
+                      fadeDuration={0}
+                    />
+                  ) : (
+                    <View style={[styles.nameScreenHero, styles.avatarPlaceholder]}>
+                      <Text style={styles.nameScreenHeroInitial}>
+                        {editingPerson?.name
+                          ? editingPerson.name.charAt(0).toUpperCase()
+                          : '?'}
+                      </Text>
+                    </View>
+                  )}
+                  <View
+                    style={{
+                      position: 'absolute',
+                      right: 4,
+                      bottom: 4,
+                      width: 24,
+                      height: 24,
+                      borderRadius: 12,
+                      backgroundColor: colors.surface,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <IconPencil size={12} color={colors.textPrimary} />
                   </View>
-                )}
+                </TouchableOpacity>
               </View>
 
               <View style={styles.nameScreenField}>
@@ -3758,6 +4040,127 @@ function GalleryMain() {
                 >
                   Save
                 </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ================= SCREEN: Change cover image (full-screen) ================= */}
+      <Modal
+        visible={Boolean(coverPickerPerson)}
+        transparent={false}
+        animationType="slide"
+        statusBarTranslucent={true}
+        onRequestClose={() => setCoverPickerPerson(null)}
+      >
+        <View style={styles.nameScreenRoot}>
+          <View style={[styles.nameScreenTopBar, { paddingTop: topInset + 8 }]}>
+            <View style={styles.nameScreenTopLeft}>
+              <TouchableOpacity
+                style={styles.nameScreenBackButton}
+                hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
+                activeOpacity={0.7}
+                accessibilityRole="button"
+                accessibilityLabel="Back"
+                onPress={() => setCoverPickerPerson(null)}
+              >
+                <IconBack size={24} color={colors.textPrimary} />
+              </TouchableOpacity>
+              <Text style={styles.nameScreenHeaderTitle}>Change cover image</Text>
+            </View>
+          </View>
+
+          <ScrollView
+            style={{ flex: 1, paddingHorizontal: 16 }}
+            showsVerticalScrollIndicator={false}
+          >
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={() => setCoverPickerSelected(null)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 12,
+                paddingVertical: 12,
+                paddingHorizontal: 4,
+                marginTop: 8,
+                marginBottom: 12,
+              }}
+            >
+              <View
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: 10,
+                  borderWidth: 2,
+                  borderColor: coverPickerSelected === null ? colors.accent : colors.textMuted,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {coverPickerSelected === null ? (
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 5,
+                      backgroundColor: colors.accent,
+                    }}
+                  />
+                ) : null}
+              </View>
+              <Text style={{ color: colors.textPrimary, fontSize: 15, fontWeight: '600' }}>
+                Auto select
+              </Text>
+            </TouchableOpacity>
+
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingBottom: 24 }}>
+              {(coverPickerPerson?.photos || []).map((p, idx) => {
+                const key = `${p.imageId}:${p.faceIndex}`;
+                const meta = photoMetaMap.get(p.imageId);
+                const uri = thumbs[key] || meta?.thumbUri || meta?.uri;
+                const isSelected = coverPickerSelected === key;
+                return (
+                  <TouchableOpacity
+                    key={`${key}-${idx}`}
+                    activeOpacity={0.7}
+                    onPress={() => setCoverPickerSelected(key)}
+                    style={{
+                      width: '23.5%',
+                      aspectRatio: 1,
+                      borderRadius: 12,
+                      overflow: 'hidden',
+                      borderWidth: isSelected ? 2.5 : 0,
+                      borderColor: colors.accent,
+                      backgroundColor: colors.surface,
+                    }}
+                  >
+                    {uri ? (
+                      <Image source={{ uri }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+                    ) : null}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </ScrollView>
+
+          <View style={{ paddingBottom: Math.max(bottomInset, 12) }}>
+            <View style={styles.nameScreenActions}>
+              <TouchableOpacity
+                style={styles.nameScreenActionBtn}
+                activeOpacity={0.7}
+                onPress={() => setCoverPickerPerson(null)}
+              >
+                <Text style={styles.nameScreenDiscardText}>Cancel</Text>
+              </TouchableOpacity>
+              <View style={styles.nameScreenActionDivider} />
+              <TouchableOpacity
+                style={styles.nameScreenActionBtn}
+                activeOpacity={0.7}
+                onPress={handleApplyCoverPicker}
+              >
+                <Text style={styles.nameScreenSaveText}>Done</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -3896,7 +4299,8 @@ function GalleryMain() {
                   disabled={selectedItems.length === 0}
                   onPress={() => {
                     if (selectedItems.length > 0) {
-                      setTrashedPhotos(prev => {
+                      GalleryNative.trashMedia(selectedItems.map(x => x.id), true).catch(() => {});
+      setTrashedPhotos(prev => {
                         const existing = new Set(prev.map(x => x.id));
                         const next = [...prev, ...selectedItems.filter(x => !existing.has(x.id))];
                         GalleryNative.writeText('trash.json', JSON.stringify(next)).catch(() => {});
@@ -4867,28 +5271,28 @@ const styles = StyleSheet.create({
   },
   floatingNavRow: {
     width: '100%',
-    maxWidth: 420,
+    maxWidth: 430,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
   },
   floatingNavDock: {
     flex: 1,
-    height: 52,
-    borderRadius: 26,
+    height: 56,
+    borderRadius: 999,
     backgroundColor: colors.surfaceGlass,
     borderWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
     elevation: 24,
     ...(Platform.OS === 'web' ? ({ backdropFilter: 'blur(20px) saturate(180%)' } as any) : {}),
   },
   floatingSearchCircle: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: colors.surfaceGlass,
     borderWidth: 0,
     alignItems: 'center',
@@ -5096,8 +5500,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 0,
     right: 0,
-    bottom: 0,
-    height: 115,
+    bottom: -1,
+    height: 116,
   },
   searchCountRow: {
     flexDirection: 'row',
@@ -5112,27 +5516,26 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   creatureNameCard: {
-    flexDirection: 'row',
+    flexDirection: 'column',
     alignItems: 'center',
+    justifyContent: 'center',
     marginHorizontal: 16,
-    marginTop: -34,
+    marginTop: -180,
     marginBottom: 4,
     zIndex: 5,
     paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: 18,
-    backgroundColor: 'rgba(20,20,22,0.72)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: colors.transparent,
+    borderWidth: 0,
     gap: 12,
   },
   creatureNameCardThumbWrap: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    width: 112,
+    height: 112,
+    borderRadius: 56,
     overflow: 'hidden',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.28)',
+    borderWidth: 0,
     backgroundColor: colors.surface,
   },
   creatureNameCardThumb: {
@@ -5145,19 +5548,21 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   creatureNameCardTextCol: {
-    flex: 1,
+    alignItems: 'center',
     minWidth: 0,
   },
   creatureNameCardTitle: {
     color: colors.textPrimary,
     fontSize: 17,
     fontWeight: '700',
+    textAlign: 'center',
   },
   creatureNameCardSubtitle: {
     color: 'rgba(255,255,255,0.72)',
     fontSize: 12.5,
     fontWeight: '500',
     marginTop: 1,
+    textAlign: 'center',
   },
   creatureNameCardChevron: {
     color: 'rgba(255,255,255,0.6)',
@@ -5371,8 +5776,7 @@ const styles = StyleSheet.create({
     height: 120,
     borderRadius: 60,
     backgroundColor: colors.surface,
-    borderWidth: 2,
-    borderColor: colors.borderStrong,
+    borderWidth: 0,
     shadowColor: colors.bg,
     shadowOffset: { width: 0, height: 8 },
     shadowOpacity: 0.45,
@@ -5573,7 +5977,7 @@ const styles = StyleSheet.create({
   },
   multiSelectBottomBar: {
     width: '100%',
-    maxWidth: 420,
+    maxWidth: 430,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',

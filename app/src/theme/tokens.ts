@@ -10,17 +10,17 @@
 import { Easing, Platform } from 'react-native';
 
 // ============================================================================
-// 1. 60-30-10 TINTED NEUTRAL + SINGLE ACCENT PALETTE (~4% cool-blue tint)
+// 1. SAMSUNG GALLERY (com.sec.android.gallery3d) DARK MODE PALETTE
 // ============================================================================
 export const primitives = {
-  black: '#0B0D12',      // 60% Tinted neutral background (never pure #000)
-  surface: '#141821',    // 30% Tinted elevated card, modal, sheet, input surface
-  muted: '#1C212D',      // Tinted inset well, inactive chip, pressed/hover surface
-  border: 'rgba(218, 226, 240, 0.12)', // Tinted neutral border at low opacity
-  text: '#F2F5FA',       // Tinted primary ink (never pure #FFF)
-  textMuted: '#949FB2',  // Tinted secondary / muted ink, timestamps, inactive nav
-  accent: '#4F8FF7',     // 10% Sole accent (ONE action per screen)
-  danger: '#E56B63',     // Muted destructive / error status only
+  black: '#010102',      // sesl_round_and_bgcolor_dark (basic_token_gray_100)
+  surface: '#17171A',    // sesl_background_color_dark (basic_token_gray_95)
+  muted: '#2D2D30',      // sesl_gray_D4 (inset / pressed / chip surface)
+  border: 'rgba(252, 252, 255, 0.12)', // Structural hairline border
+  text: '#FCFCFF',       // sesl_text1_dark (basic_token_gray_01)
+  textMuted: '#A3A3A7',  // sesl_secondary_text_color_dark (basic_token_gray_40)
+  accent: '#598FFF',     // sesl_primary_dark_color_dark (basic_token_primary_40)
+  danger: '#FF453A',     // Destructive / error status
 } as const;
 
 // ============================================================================
@@ -32,10 +32,10 @@ export const colors = {
   surface: primitives.surface,
   surfaceInset: primitives.muted,
   surfaceElevated: primitives.surface,
-  surfaceGlass: 'rgba(20, 24, 33, 0.88)',
-  surfaceGlassHeavy: 'rgba(20, 24, 33, 0.96)',
-  overlayScrim: 'rgba(11, 13, 18, 0.68)',
-  overlaySubtle: 'rgba(218, 226, 240, 0.10)',
+  surfaceGlass: 'rgba(23, 23, 26, 0.88)',
+  surfaceGlassHeavy: 'rgba(23, 23, 26, 0.96)',
+  overlayScrim: 'rgba(1, 1, 2, 0.68)',
+  overlaySubtle: 'rgba(252, 252, 255, 0.10)',
 
   // Text
   textPrimary: primitives.text,
@@ -44,14 +44,14 @@ export const colors = {
 
   // Borders & Dividers
   border: primitives.border,
-  borderStrong: 'rgba(218, 226, 240, 0.22)',
+  borderStrong: 'rgba(252, 252, 255, 0.22)',
 
   // Brand / Interactive / Status
   accent: primitives.accent,
-  accentSubtle: 'rgba(79, 143, 247, 0.14)',
-  accentBorder: 'rgba(79, 143, 247, 0.34)',
+  accentSubtle: 'rgba(89, 143, 255, 0.14)',
+  accentBorder: 'rgba(89, 143, 255, 0.34)',
   danger: primitives.danger,
-  dangerSubtle: 'rgba(229, 107, 99, 0.14)',
+  dangerSubtle: 'rgba(255, 69, 58, 0.14)',
 
   // Contrast Helpers
   onAccent: primitives.black,
@@ -117,8 +117,18 @@ export const radii = {
   sm: 10,
   md: 14,
   lg: 18,
-  sheet: 24,
-  pill: 9999,
+  sheet: 26, // sesl_dialog_background_corner_radius / sesl_rounded_corner_radius
+  pill: 999, // sesl_figma_floating_component_background_radius
+} as const;
+
+export const effects = {
+  blur: {
+    glass: 20,
+  },
+  borderWidth: {
+    hairline: 1,
+    focus: 2,
+  },
 } as const;
 
 export const iconSizes = {
@@ -144,11 +154,11 @@ export const interaction = {
     full: 1,
   },
   duration: {
-    fast: 150,
-    normal: 250,
-    base: 200,
-    medium: 250,
-    slow: 350,
+    fast: 150,   // bottom_sheet_slide_duration (150ms)
+    base: 200,   // fragment_trans_duration_translate (200ms)
+    normal: 200, // section / page transition
+    medium: 300, // design_tab_indicator_anim_duration_ms (300ms)
+    slow: 400,   // bottom_bar_slide_up_duration (400ms)
     max: 500,
   },
   easing: {

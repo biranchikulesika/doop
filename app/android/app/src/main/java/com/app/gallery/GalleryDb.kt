@@ -51,6 +51,13 @@ class GalleryDb(private val context: Context) :
     db.setForeignKeyConstraintsEnabled(true)
   }
 
+  override fun onOpen(db: SQLiteDatabase) {
+    super.onOpen(db)
+    db.rawQuery("PRAGMA synchronous = NORMAL", null).use {}
+    db.rawQuery("PRAGMA cache_size = -8000", null).use {}
+    db.rawQuery("PRAGMA temp_store = MEMORY", null).use {}
+  }
+
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL(
         """
@@ -278,6 +285,7 @@ class GalleryDb(private val context: Context) :
           PRIMARY KEY (collection_id, media_id)
         )
         """.trimIndent())
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_col_items_col ON collection_items(collection_id, sort_order)")
 
     // Smart tags for scenes, objects, animals, events, and user-defined labels.
     db.execSQL(
@@ -926,7 +934,7 @@ class GalleryDb(private val context: Context) :
         """
         SELECT j.id, j.attempts FROM analysis_jobs j
         JOIN media m ON m.id = j.media_id
-        WHERE m.mediastore_id = ? AND m.media_type = 'image' AND m.is_deleted = 0 AND j.task = ?
+        WHERE m.mediastore_id = ? AND m.media_type IN ('image', 'video') AND m.is_deleted = 0 AND j.task = ?
         """.trimIndent(),
         arrayOf(mediaMsId.toString(), task)).use { c ->
       if (c.moveToFirst()) {

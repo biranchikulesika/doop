@@ -48,8 +48,7 @@ const NativeGalleryVideoView: React.ComponentType<{
   style?: any;
 }> | null =
   Platform.OS === 'android'
-    ? // eslint-disable-next-line @typescript-eslint/no-var-requires
-      require('react-native').requireNativeComponent('GalleryVideoView')
+    ? require('react-native').requireNativeComponent('GalleryVideoView')
     : null;
 
 export type ViewerMedia = {
@@ -664,12 +663,12 @@ function MediaViewer({
       } else if (e.key === 'ArrowLeft') {
         goTo(latest.current.currentIndex - 1, true);
       } else if (e.key === 'Escape') {
-        latest.current.onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [goTo]);
+  }, [goTo, handleClose]);
 
   const handleDoubleTap = useCallback(
     (pageX: number, pageY: number) => {
@@ -1024,11 +1023,11 @@ function MediaViewer({
         closeMetadata();
         return true;
       }
-      onClose();
+      handleClose();
       return true;
     });
     return () => sub.remove();
-  }, [closeMetadata, onClose]);
+  }, [closeMetadata, handleClose]);
 
   // ---- Toolbar actions -----------------------------------------------------
   const handleHeart = useCallback(() => {
@@ -1274,7 +1273,7 @@ function MediaViewer({
                   !showingMetadata &&
                   scaleRef.current <= 1.05
                 ) {
-                  closeViewerAnimated();
+                  handleClose();
                 }
               },
             } as any)
@@ -1601,7 +1600,7 @@ function MediaViewer({
             accessibilityRole="button"
           >
             <IconHeart
-              size={20}
+              size={24}
               color={
                 favorites && favorites[String(currentPhoto.id)]
                   ? colors.danger
@@ -1619,7 +1618,7 @@ function MediaViewer({
             accessibilityLabel="Share"
             accessibilityRole="button"
           >
-            <IconShare size={20} color={colors.textMuted} strokeWidth={1.8} />
+            <IconShare size={24} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
           <TouchableOpacity
             style={[
@@ -1634,7 +1633,7 @@ function MediaViewer({
             accessibilityRole="button"
             accessibilityState={{ disabled: currentPhoto.mediaType === 'video' }}
           >
-            <IconCopy size={20} color={colors.textMuted} strokeWidth={1.8} />
+            <IconCopy size={24} color={colors.textMuted} strokeWidth={1.8} />
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.toolbarButton}
@@ -1673,7 +1672,7 @@ function MediaViewer({
 
       {currentPhoto.burstItems && currentPhoto.burstItems.length > 1 && !showingMetadata ? (
         <View
-          style={[styles.burstPanelWrap, { bottom: Math.max(insets.bottom, 12) + 84 }]}
+          style={[styles.burstPanelWrap, { bottom: Math.max(insets.bottom, 12) + 128 }]}
           pointerEvents="box-none"
         >
           {burstStripOpen ? (
@@ -1706,10 +1705,10 @@ function MediaViewer({
             style={styles.burstTogglePill}
             activeOpacity={0.8}
             onPress={() => setBurstStripOpen(v => !v)}
+            accessibilityRole="button"
+            accessibilityLabel={burstStripOpen ? 'Close burst shots' : `Show ${currentPhoto.burstItems.length} burst shots`}
           >
-            <Text style={styles.motionPillText}>
-              {burstStripOpen ? 'Close' : `${currentPhoto.burstItems.length} shots`}
-            </Text>
+            <IconCopy size={18} color={colors.textPrimary} strokeWidth={1.8} />
           </TouchableOpacity>
         </View>
       ) : null}
@@ -2009,21 +2008,22 @@ const styles = StyleSheet.create({
   },
   toolbar: {
     width: '100%',
-    maxWidth: 420,
-    height: 52,
-    borderRadius: 26,
+    maxWidth: 430,
+    height: 56,
+    borderRadius: 999,
     backgroundColor: colors.surfaceGlass,
     borderWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
   },
   burstPanelWrap: {
     position: 'absolute',
     left: 0,
     right: 0,
-    alignItems: 'center',
+    paddingLeft: 16,
+    alignItems: 'flex-start',
     zIndex: 26,
     gap: 8,
   },

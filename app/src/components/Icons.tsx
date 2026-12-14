@@ -680,3 +680,17 @@ export const IconCopy = createSvgIcon(
     </View>
   )
 );
+
+export const IconPencil = createSvgIcon(
+  () => (
+    <>
+      <path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+      <path d="m15 5 4 4" />
+    </>
+  ),
+  (color, size) => (
+    <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size * 0.65, height: 2, backgroundColor: color, transform: [{ rotate: '-45deg' }] }} />
+    </View>
+  )
+);
