@@ -1,95 +1,68 @@
-# On-device People gallery (React Native)
+# Doop App
 
-Android app that finds faces in your photo gallery, groups them into people, and
-lets you put a name on each person. Everything runs on the device with ONNX
-Runtime; no server, no network calls.
+React Native app with an Android native layer (`Kotlin` + `SQLite`) and a `Vite` web preview. All AI inference runs locally on the device using ONNX Runtime and ML Kit.
 
-It is a port of the Python pipeline in `../ml`, and the port is checked against
-InsightFace itself (see **Verifying the port** below).
+---
 
-## How it works
+## How the Pipeline Works
 
-| Stage | What happens |
-| --- | --- |
-| Gallery scan | Native module queries `MediaStore` for every image |
-| Decode | Kotlin decodes to raw RGBA (React Native has no image decoder) |
-| Detection | SCRFD-500M at **two scales**, 128×128 and 640×640 |
-| Recognition | MobileFaceNet, 512-d, L2-normalised, from 5-point aligned crops |
-| Grouping | Average-linkage agglomerative clustering on cosine distance, threshold `0.65` |
-| Names | Stored against a stable per-person anchor, so they survive re-clustering |
+| Stage | What Happens |
+|---|---|
+| **Scan** | `GalleryModule.kt` syncs photos from Android `MediaStore` into `gallery_intel.db`. |
+| **Decode** | Native Kotlin decodes and letterboxes images to raw RGBA. |
+| **Detect** | `det_500m.onnx` (SCRFD-500M) finds faces at `128x128` and `640x640`, then applies global NMS. |
+| **Embed** | `w600k_mbf.onnx` (MobileFaceNet) turns 5-point aligned `112x112` crops into 512-D vectors. |
+| **Cluster** | `GalleryDb.kt` (`clusterFromDb`) groups faces by cosine distance (`threshold = 0.65`) using average linkage. |
+| **Label** | `expr_v1.onnx`, `pet_det_v1.onnx`, `scene_doc_v1.onnx`, and ML Kit OCR tag expressions, pets, objects, scenes, and text. |
 
-Detection runs at two scales because that is what InsightFace does by default
-(`DEFAULT_DET_SIZES = [(128,128), (640,640)]`); candidates from both passes are
-stacked and then reduced by a single global NMS. A fixed 640 pass alone misses
-small faces.
+Running SCRFD at two scales (`128x128` and `640x640`) matches InsightFace's default behavior so small and distant faces are not missed.
 
-## Running it
+---
 
-```sh
+## Running Locally
+
+```bash
 npm install
-npm run android          # needs a connected device or running emulator
+
+# Android (connected device or emulator)
+npm run android
+
+# Web preview (http://localhost:3000)
+npx vite
 ```
 
-Grant photo access when prompted. The first scan is slow (a couple of seconds
-per photo); later scans only process photos that are new, so they are quick.
+Grant photo access when prompted on Android. Background indexing starts automatically and pauses while you scroll or view a photo.
 
-## Verifying the port
+---
 
-`ml/golden/make_golden.py` regenerates `ml/golden/scrfd_golden.json` from InsightFace:
-raw model tensors at each scale, the authoritative detections and keypoints, and
-recognition embeddings. It also embeds the real library's clustering result.
+## Code Layout
 
-```sh
-cd app && npm run test:port
+```text
+app/
+├── App.tsx                   # Main app shell and indexing flow
+├── src/
+│   ├── components/           # Reusable UI components
+│   ├── ui/                   # Screens and views
+│   ├── theme/                # Design tokens
+│   ├── ml/                   # scrfd.ts, recognize.ts, cluster.ts, ort.ts, ort.web.ts
+│   ├── index/                # galleryIndex.ts
+│   ├── native/               # gallery.ts, gallery.web.ts
+│   └── updater/              # Signed APK update checker
+└── android/app/src/main/
+    ├── assets/models/        # Bundled .onnx models
+    └── java/com/app/gallery/ # GalleryModule.kt, GalleryDb.kt
 ```
 
-Checks the TypeScript against it:
+`src/ml/` avoids React Native UI imports where possible so core math and clustering stay easy to test in Node.
 
-```
-=== group: 1280x886 ===
-  ok   faces: ts=6 insightface=6
-  ok   max bbox error: 0.0939 px
-  ok   max kps error: 0.0668 px
-  ok   mean embedding cosine: 0.999897
-=== real_library: user-validated grouping ===
-  ok   cluster sizes: ts=[16,4,1] python=[16,4,1]
-```
+---
 
-Boxes and keypoints land within ~0.1 px of InsightFace. Embeddings agree to
-cosine 0.995+. Score differences are ~3e-4, which is just float32 accumulation
-order differing between the two ONNX runtimes.
+## Bundled Models
 
-## Layout
+Stored in `android/app/src/main/assets/models/`:
 
-```
-src/ml/scrfd.ts          resize/pad, anchors, decode, two-scale detect, NMS
-src/ml/recognize.ts      ArcFace similarity align, embed helpers, cosine distance
-src/ml/cluster.ts        average-linkage agglomerative clustering
-src/ml/ort.ts            ONNX session wiring + facesIn()
-src/ml/test_port.ts      the check above (Node, not shipped in the app)
-src/native/gallery.ts    typed bridge to the Kotlin module
-src/index/galleryIndex.ts  incremental index, people grouping, name persistence
-android/.../gallery/     GalleryModule.kt, GalleryPackage.kt
-```
-
-`src/ml/*.ts` deliberately import nothing from React Native so the inference
-core stays runnable in plain Node for testing.
-
-## Models
-
-`det_500m.onnx` and `w600k_mbf.onnx` from InsightFace's `buffalo_sc`, bundled as
-Android assets under `android/app/src/main/assets/models/` and loaded via
-`file:///android_asset/models/...`.
-
-## Notes and limits
-
-- Android only so far; `App.tsx` shows an explicit message elsewhere. The iOS
-  side would need the same native module written in Swift/ObjC.
-- Labels and the index persist as one JSON file in the app's private storage
-  (via the native module, so there is no AsyncStorage dependency).
-- A person is anchored to its single largest face. Re-indexing a photo could
-  move that anchor and lose a name.
-- `0.65` was tuned on one small library of 3 people; worth re-checking on a
-  larger and more varied one.
-- The debug APK is large (~16 MB of models plus three ABIs of ONNX Runtime).
-  Release builds should use ABI splits.
+- `det_500m.onnx`: SCRFD-500M face detector
+- `w600k_mbf.onnx`: MobileFaceNet 512-D face embedder
+- `expr_v1.onnx`: FER+ facial expression classifier
+- `pet_det_v1.onnx`: YOLOv10n pet and COCO object detector
+- `scene_doc_v1.onnx`: MobileNetV2 scene classifier
