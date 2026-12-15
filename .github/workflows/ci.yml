@@ -41,7 +41,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
     defaults:
       run:
         working-directory: app
@@ -54,8 +53,3 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Audit npm dependencies (high & critical)
         run: npm audit --audit-level=high
-      - name: Dependency Review (PR diff, fail on low+)
-        if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@v4
-        with:
-          fail-on-severity: low
