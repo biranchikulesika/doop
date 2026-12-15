@@ -6,23 +6,23 @@ recognition embeddings with InsightFace's own alignment (skimage similarity
 transform + cv2.warpAffine). The TypeScript port in app/src/ml is checked
 against the resulting ml/golden/scrfd_golden.json.
 
-    .venv/bin/python ml/make_golden.py
+    .venv/bin/python ml/golden/make_golden.py
 """
 
 import json
 import pathlib
-import sys
 import warnings
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 from skimage.transform import SimilarityTransform
+from sklearn.cluster import AgglomerativeClustering
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-ROOT = pathlib.Path(__file__).resolve().parent
-GOLDEN = ROOT / "golden"
+GOLDEN = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = GOLDEN.parent.parent
 SCALES = [(128, 128), (640, 640)]
 DET_THRESH = 0.5
 NMS_THRESH = 0.4
@@ -38,9 +38,30 @@ ARCFACE_DST = np.array(
 )
 
 INPUTS = {
-    "group": ROOT.parent / "samples" / "sample_group.jpg",
-    "single": ROOT.parent / "samples" / "sample_single.jpg",
+    "group": REPO_ROOT / "samples" / "sample_group.jpg",
+    "single": REPO_ROOT / "samples" / "sample_single.jpg",
 }
+
+
+def group_faces(vecs: np.ndarray, labels: list[str], threshold: float) -> list[list[str]]:
+    """Average-linkage cosine-distance clustering matching app/src/ml/cluster.ts."""
+    if len(vecs) < 2:
+        return [[label] for label in labels]
+    distance = 1.0 - (vecs @ vecs.T)
+    np.fill_diagonal(distance, 0.0)
+    groups = AgglomerativeClustering(
+        n_clusters=None,
+        distance_threshold=threshold,
+        metric="precomputed",
+        linkage="average",
+    ).fit_predict(distance)
+    buckets: dict[int, list[int]] = {}
+    for i, g in enumerate(groups):
+        buckets.setdefault(int(g), []).append(i)
+    return sorted(
+        ([labels[i] for i in idx] for idx in buckets.values()),
+        key=lambda members: (-len(members), min(members)),
+    )
 
 
 def norm_crop(bgr: np.ndarray, kps: np.ndarray) -> np.ndarray:
@@ -66,8 +87,7 @@ def main() -> None:
     det_in, rec_in = det.get_inputs()[0].name, rec.get_inputs()[0].name
 
     # The detector instance InsightFace itself builds: no static input_size, so
-    # it defaults to both DEFAULT_DET_SIZES, exactly as ml/detect.py gets via
-    # FaceAnalysis.prepare.
+    # it defaults to both DEFAULT_DET_SIZES.
     from insightface.model_zoo import get_model
 
     ref = get_model(str(GOLDEN / "det_500m.onnx"), providers=["CPUExecutionProvider"])
@@ -116,10 +136,6 @@ def main() -> None:
             e = rec.run(None, {rec_in: blob[None]})[0].ravel()
             embeddings.append(e / np.linalg.norm(e))
 
-        # Reference clustering, using the same code path as ml/cluster.py.
-        sys.path.insert(0, str(ROOT))
-        from cluster import group_faces
-
         groups = group_faces(np.stack(embeddings), [f"{key}:{i}" for i in range(len(dets))], 0.65)
 
         out[key] = {
@@ -137,24 +153,6 @@ def main() -> None:
         print(f"{key}: clusters {sorted([len(g) for g in groups], reverse=True)}")
 
     dst = GOLDEN / "scrfd_golden.json"
-
-    # The real photo library, so the TypeScript clustering is checked against the
-    # grouping the user already validated visually (16 / 4 / 1).
-    csv_path = ROOT.parent / "output" / "embeddings.csv"
-    if csv_path.exists():
-        sys.path.insert(0, str(ROOT))
-        from cluster import group_faces, load_rows
-
-        rows, vecs, labels = load_rows(csv_path)
-        real_groups = group_faces(vecs, labels, 0.65)
-        out["real_library"] = {
-            "threshold": 0.65,
-            "embeddings": vecs.tolist(),
-            "labels": labels,
-            "cluster_sizes": sorted((len(g) for g in real_groups), reverse=True),
-        }
-        print(f"real_library: {len(rows)} faces -> clusters {out['real_library']['cluster_sizes']}")
-
     dst.write_text(json.dumps(out))
     print(f"wrote {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
 

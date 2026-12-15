@@ -17,8 +17,7 @@ export const DET_SIZE = 640;
 /**
  * InsightFace runs SCRFD at two scales when no explicit input_size is given
  * (insightface DEFAULT_DET_SIZES), stacks the candidates, then applies one
- * global NMS. ml/detect.py uses FaceAnalysis with the default det_size, so the
- * on-device path must do the same or it will miss small faces.
+ * global NMS, so the on-device path must do the same or it will miss small faces.
  */
 export const DET_SIZES: [number, number][] = [
   [128, 128],

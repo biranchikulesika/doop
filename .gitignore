@@ -59,3 +59,7 @@ local.properties
 Thumbs.db
 .idea/
 .vscode/
+
+# Demo photos (keep folder tracked, ignore user-dropped images)
+demo_photos/*
+!demo_photos/.gitkeep

@@ -2,8 +2,8 @@
  * Cosine-distance agglomerative clustering with average linkage.
  *
  * Matches sklearn's AgglomerativeClustering(metric="precomputed",
- * linkage="average", n_clusters=None), which is what ml/cluster.py uses, so the
- * on-device grouping matches the validated Python pipeline.
+ * linkage="average", n_clusters=None) as used in ml/golden/make_golden.py, so
+ * the on-device grouping matches the validated Python reference.
  *
  * Cost model (this is the app's hottest algorithm on a full-size gallery):
  *

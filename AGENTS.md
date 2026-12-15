@@ -81,8 +81,8 @@ This file is the single source of truth for AI agents and developers working on 
 - **Native Bridge & Android Persistence (`app/src/native/gallery.ts`, `gallery.web.ts`, `app/android/app/src/main/java/com/app/gallery/`)**:
   - `GalleryModule.kt` and `GalleryDb.kt` own MediaStore sync, SQLite persistence (`media`, `faces`, `face_embeddings`, `persons`, `person_faces`, `analysis_jobs`), and native clustering (`clusterFromDb`).
   - Keep `gallery.web.ts` and `ort.web.ts` compatible for browser preview (`localhost:3000`).
-- **Python Reference Pipeline (`ml/`)**:
-  - `detect.py`, `embed.py`, `cluster.py`, `pipeline.py` — reference implementation for thresholds and clustering parity.
+- **Python Golden Reference (`ml/golden/`)**:
+  - `make_golden.py`, `scrfd_golden.json` — golden reference fixtures for verifying TypeScript ONNX port parity (`npm run test:port`).
 
 ---
 
