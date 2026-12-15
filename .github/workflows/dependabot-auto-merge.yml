@@ -1,0 +1,50 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependabot-auto-merge:
+    name: Evaluate Dependabot Auto-Merge
+    runs-on: ubuntu-latest
+    # Strictly gate on Dependabot bot; never check out untrusted PR code or expose custom secrets.
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable native auto-merge for eligible patch/minor updates
+        if: >-
+          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+           steps.metadata.outputs.update-type == 'version-update:semver-minor') &&
+          steps.metadata.outputs.dependency-names != 'react-native' &&
+          !contains(steps.metadata.outputs.dependency-names, 'react-native,') &&
+          !endsWith(steps.metadata.outputs.dependency-names, ', react-native') &&
+          !contains(steps.metadata.outputs.dependency-names, '@react-native/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"
+
+      - name: Require manual review for major or RN-core updates
+        if: >-
+          (steps.metadata.outputs.update-type != 'version-update:semver-patch' &&
+           steps.metadata.outputs.update-type != 'version-update:semver-minor') ||
+          steps.metadata.outputs.dependency-names == 'react-native' ||
+          contains(steps.metadata.outputs.dependency-names, 'react-native,') ||
+          endsWith(steps.metadata.outputs.dependency-names, ', react-native') ||
+          contains(steps.metadata.outputs.dependency-names, '@react-native/')
+        run: |
+          echo "Auto-merge skipped for update-type='${{ steps.metadata.outputs.update-type }}' deps='${{ steps.metadata.outputs.dependency-names }}'. Manual review required."
