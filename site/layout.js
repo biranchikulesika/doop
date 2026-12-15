@@ -5,8 +5,8 @@
   if (!page) return;
 
   const navItems = [
-    { id: 'privacy', label: 'Privacy', href: '/privacy' },
-    { id: 'terms', label: 'Terms', href: '/terms' },
+    { id: 'privacy', label: 'Privacy', href: '/privacy/' },
+    { id: 'terms', label: 'Terms', href: '/terms/' },
   ];
 
   const header = document.createElement('header');

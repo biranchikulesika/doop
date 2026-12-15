@@ -11,11 +11,13 @@
   <meta property="og:title" content="Doop - Private On-Device Photo &amp; Face Gallery" />
   <meta property="og:description" content="A fast, private Android gallery that groups your photos and videos on your device. Nothing ever leaves your phone." />
   <meta property="og:url" content="https://doop.kulesika.in/" />
-  <meta property="og:image" content="https://doop.kulesika.in/logo.png" />
-  <meta name="twitter:card" content="summary" />
+  <meta property="og:image" content="https://doop.kulesika.in/og-image.png" />
+  <meta property="og:image:width" content="2400" />
+  <meta property="og:image:height" content="1260" />
+  <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Doop - Private On-Device Photo &amp; Face Gallery" />
   <meta name="twitter:description" content="A fast, private Android gallery that groups your photos and videos on your device." />
-  <meta name="twitter:image" content="https://doop.kulesika.in/logo.png" />
+  <meta name="twitter:image" content="https://doop.kulesika.in/og-image.png" />
   <link rel="icon" type="image/png" href="/logo.png" />
   <link rel="stylesheet" href="/styles.css" />
   <script type="application/ld+json">
@@ -42,8 +44,9 @@
       <h1>Private by design.</h1>
       <p>A fast gallery that groups your photos and videos on your device. Nothing ever leaves your phone.</p>
       <div class="actions">
-        <a class="btn primary" href="https://github.com/biranchikulesika/doop" target="_blank" rel="noopener noreferrer">View on GitHub</a>
-        <a class="btn" href="mailto:doop@kulesika.in?subject=Hello%20from%20Doop">Get in Touch</a>
+        <a id="apk-download" class="btn primary" href="https://github.com/biranchikulesika/doop/releases/latest" target="_blank" rel="noopener noreferrer">Download APK</a>
+        <a class="btn" href="https://github.com/biranchikulesika/doop" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+        <a class="btn" href="mailto:doop@kulesika.in?subject=Hello%20from%20Doop&body=Hi%20Biranchi%2C%0A%0AI%E2%80%99m%20using%20Doop%20and%20wanted%20to%20share%20a%20quick%20thought%3A%0A%0A">Get in Touch</a>
       </div>
       <div class="social-row">
         <a href="https://biranchikulesika.com" target="_blank" rel="noopener noreferrer">Website</a>
@@ -54,5 +57,23 @@
     </main>
   </div>
   <script src="/layout.js" data-active="home"></script>
+  <script>
+    fetch('https://api.github.com/repos/biranchikulesika/doop/releases/latest')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rel) => {
+        if (!rel || !Array.isArray(rel.assets)) return;
+        const apk = rel.assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.apk'));
+        const btn = document.getElementById('apk-download');
+        if (apk && apk.browser_download_url && btn) {
+          btn.href = apk.browser_download_url;
+          btn.removeAttribute('target');
+          btn.removeAttribute('rel');
+          if (rel.tag_name) {
+            btn.textContent = `Download APK (${rel.tag_name})`;
+          }
+        }
+      })
+      .catch(() => {});
+  </script>
 </body>
 </html>

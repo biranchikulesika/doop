@@ -1,6 +1,6 @@
 /**
  * Checks the TypeScript inference port against ml/golden/scrfd_golden.json,
- * which ml/make_golden.py generates from InsightFace itself.
+ * which ml/golden/make_golden.py generates from InsightFace itself.
  *
  *     npx tsx src/ml/test_port.ts
  *
