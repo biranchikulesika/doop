@@ -53,3 +53,8 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Audit npm dependencies (high & critical)
         run: npm audit --audit-level=high
+      - name: Audit Python ML dependencies (pip-audit)
+        working-directory: .
+        run: |
+          python3 -m pip install --quiet pip-audit
+          python3 -m pip_audit --no-deps -r ml/requirements.txt
