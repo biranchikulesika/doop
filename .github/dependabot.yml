@@ -3,17 +3,17 @@ updates:
   - package-ecosystem: npm
     directory: /app
     schedule:
-      interval: weekly
+      interval: daily
     open-pull-requests-limit: 5
 
   - package-ecosystem: gradle
     directory: /app/android
     schedule:
-      interval: weekly
+      interval: daily
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
     open-pull-requests-limit: 3
