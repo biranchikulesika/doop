@@ -17,6 +17,7 @@ import {
   ScrollView,
   StatusBar,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -93,6 +94,10 @@ import {
   IconMail,
 } from './src/components/Icons';
 import { EmptyStateIllustration } from './src/components/EmptyStateIllustration';
+import { UpdateModal } from './src/components/UpdateModal';
+import { AppUpdaterBridge } from './src/updater/updater';
+import type { DownloadProgress, UpdateCheckResult, UpdatePhase } from './src/updater/types';
+import { shouldPromptForUpdate } from './src/updater/version';
 
 type MainTab = 'pictures' | 'people' | 'albums';
 
@@ -837,6 +842,207 @@ function GalleryMain() {
   const [favorites, setFavorites] = useState<Record<string, boolean>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [licensesOpen, setLicensesOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase>('available');
+  const [updateProgress, setUpdateProgress] = useState<DownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [manualUpdateStatus, setManualUpdateStatus] = useState<string | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [inAppUpdatesEnabled, setInAppUpdatesEnabled] = useState(false);
+  const downloadedApkPathRef = useRef<string | null>(null);
+  const skippedVersionRef = useRef<number>(0);
+  const pendingEnableUpdatesRef = useRef(false);
+
+  const persistUpdaterPrefs = useCallback(async (patch: Record<string, unknown>) => {
+    try {
+      const raw = await GalleryNative.readText('updater_prefs.json').catch(() => null);
+      const prev = raw ? JSON.parse(raw) : {};
+      await GalleryNative.writeText('updater_prefs.json', JSON.stringify({ ...prev, ...patch }));
+    } catch {
+      // Ignore prefs write failure.
+    }
+  }, []);
+
+  const handleToggleInAppUpdates = useCallback(
+    async (next: boolean) => {
+      if (!AppUpdaterBridge.isSupported) {
+        setInAppUpdatesEnabled(next);
+        setManualUpdateStatus(next ? 'Enabled for preview (Android only)' : null);
+        return;
+      }
+      if (!next) {
+        setInAppUpdatesEnabled(false);
+        await persistUpdaterPrefs({ inAppUpdatesEnabled: false });
+        return;
+      }
+      const allowed = await AppUpdaterBridge.canInstallPackages().catch(() => false);
+      if (allowed) {
+        setInAppUpdatesEnabled(true);
+        await persistUpdaterPrefs({ inAppUpdatesEnabled: true });
+      } else {
+        pendingEnableUpdatesRef.current = true;
+        await AppUpdaterBridge.openInstallPermissionSettings().catch(() => {
+          pendingEnableUpdatesRef.current = false;
+        });
+      }
+    },
+    [persistUpdaterPrefs]
+  );
+
+  const runUpdateCheck = useCallback(async (isManual: boolean) => {
+    if (!AppUpdaterBridge.isSupported) {
+      if (isManual) setManualUpdateStatus('Available on Android builds');
+      return;
+    }
+    if (isCheckingUpdate) return;
+    if (isManual) {
+      setIsCheckingUpdate(true);
+      setManualUpdateStatus('Checking…');
+    }
+    try {
+      const prefsRaw = await GalleryNative.readText('updater_prefs.json').catch(() => null);
+      const prefs = prefsRaw ? JSON.parse(prefsRaw) : {};
+      const now = Date.now();
+      const lastCheckAt = typeof prefs?.lastCheckAt === 'number' ? prefs.lastCheckAt : 0;
+      const skipped = typeof prefs?.skippedVersionCode === 'number' ? prefs.skippedVersionCode : 0;
+      const enabled = Boolean(prefs?.inAppUpdatesEnabled);
+      skippedVersionRef.current = skipped;
+
+      if (!isManual && (!enabled || now - lastCheckAt < 24 * 60 * 60 * 1000)) {
+        return;
+      }
+
+      const res = await AppUpdaterBridge.checkForUpdate();
+      await persistUpdaterPrefs({ lastCheckAt: now });
+
+      if (shouldPromptForUpdate(res, skipped, isManual)) {
+        setUpdateInfo(res);
+        setUpdatePhase('available');
+        setUpdateProgress(null);
+        setUpdateError(null);
+        setUpdateModalOpen(true);
+        if (isManual) setManualUpdateStatus(`Version ${res.latestVersionName} available`);
+      } else if (isManual) {
+        setManualUpdateStatus('You’re up to date');
+      }
+    } catch (e: any) {
+      if (isManual) {
+        setManualUpdateStatus(e?.message || 'Could not check for updates');
+      }
+    } finally {
+      if (isManual) setIsCheckingUpdate(false);
+    }
+  }, [isCheckingUpdate, persistUpdaterPrefs]);
+
+  const launchDownloadedInstall = useCallback(async (apkPath: string, versionCode: number) => {
+    const canInstall = await AppUpdaterBridge.canInstallPackages();
+    if (!canInstall) {
+      setUpdatePhase('permission_required');
+      return;
+    }
+    setUpdatePhase('installing');
+    try {
+      const outcome = await AppUpdaterBridge.installApk(apkPath, versionCode);
+      if (outcome === 'cancelled') {
+        setUpdatePhase('available');
+      } else if (outcome === 'failed') {
+        setUpdateError('Installation did not complete. Please try again.');
+        setUpdatePhase('error');
+      } else {
+        setUpdateModalOpen(false);
+      }
+    } catch (e: any) {
+      setUpdateError(e?.message || 'Could not launch installer.');
+      setUpdatePhase('error');
+    }
+  }, []);
+
+  const handleDownloadAndInstall = useCallback(async () => {
+    if (!updateInfo) return;
+    setUpdatePhase('downloading');
+    setUpdateProgress({ downloadedBytes: 0, totalBytes: updateInfo.apkSizeBytes, progress: 0 });
+    setUpdateError(null);
+    try {
+      const apkPath = await AppUpdaterBridge.downloadUpdate(updateInfo, p => setUpdateProgress(p));
+      downloadedApkPathRef.current = apkPath;
+      await launchDownloadedInstall(apkPath, updateInfo.latestVersionCode);
+    } catch (e: any) {
+      const msg = e?.message || 'Download failed.';
+      if (msg.toLowerCase().includes('cancel')) {
+        setUpdatePhase('available');
+      } else {
+        setUpdateError(msg);
+        setUpdatePhase('error');
+      }
+    }
+  }, [updateInfo, launchDownloadedInstall]);
+
+  const handleSkipUpdateVersion = useCallback(async () => {
+    if (!updateInfo) return;
+    skippedVersionRef.current = updateInfo.latestVersionCode;
+    try {
+      const prefsRaw = await GalleryNative.readText('updater_prefs.json').catch(() => null);
+      const prefs = prefsRaw ? JSON.parse(prefsRaw) : {};
+      await GalleryNative.writeText(
+        'updater_prefs.json',
+        JSON.stringify({ ...prefs, skippedVersionCode: updateInfo.latestVersionCode })
+      );
+    } catch {
+      // Ignore prefs write failure.
+    }
+    setUpdateModalOpen(false);
+  }, [updateInfo]);
+
+  useEffect(() => {
+    if (!AppUpdaterBridge.isSupported) return;
+    let cancelled = false;
+    GalleryNative.readText('updater_prefs.json')
+      .then(async raw => {
+        if (cancelled) return;
+        const prefs = raw ? JSON.parse(raw) : {};
+        const enabled = Boolean(prefs?.inAppUpdatesEnabled);
+        if (enabled) {
+          const allowed = await AppUpdaterBridge.canInstallPackages().catch(() => false);
+          if (!cancelled) setInAppUpdatesEnabled(allowed);
+        }
+      })
+      .catch(() => {});
+    AppUpdaterBridge.getCurrentAppInfo()
+      .then(info => {
+        if (cancelled || !info) return;
+        if (info.justUpdated) {
+          AppUpdaterBridge.cleanupUpdateCache().catch(() => {});
+        }
+      })
+      .catch(() => {});
+    const timer = setTimeout(() => {
+      if (!cancelled && AppState.currentState === 'active') {
+        void runUpdateCheck(false);
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [runUpdateCheck]);
+
+  useEffect(() => {
+    if (!AppUpdaterBridge.isSupported) return;
+    const sub = AppState.addEventListener('change', async next => {
+      if (next !== 'active') return;
+      if (pendingEnableUpdatesRef.current) {
+        pendingEnableUpdatesRef.current = false;
+        const allowed = await AppUpdaterBridge.canInstallPackages().catch(() => false);
+        setInAppUpdatesEnabled(allowed);
+        await persistUpdaterPrefs({ inAppUpdatesEnabled: allowed });
+      }
+      if (updatePhase === 'permission_required' && updateInfo && downloadedApkPathRef.current) {
+        void launchDownloadedInstall(downloadedApkPathRef.current, updateInfo.latestVersionCode);
+      }
+    });
+    return () => sub.remove();
+  }, [updatePhase, updateInfo, launchDownloadedInstall, persistUpdaterPrefs]);
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
   // Navigation overlay fade state (menu/detail overlays shrink the nav toward
   const searchComposerInputRef = useRef<TextInput>(null);
@@ -2215,10 +2421,6 @@ function GalleryMain() {
   const favoritePeople = useMemo(() => {
     return allPeople.filter(p => favorites[p.id]);
   }, [allPeople, favorites]);
-
-  // Faces the app found but never got a name for. Surfaced as a single
-  // "Review unnamed people" shortcut in Settings instead of a whole screen.
-  const unnamedPeopleCount = useMemo(() => allPeople.filter(p => !p.name).length, [allPeople]);
 
   const photoMetaMap = useMemo(() => {
     const map = new Map<
@@ -4714,43 +4916,6 @@ function GalleryMain() {
             ]}
             showsVerticalScrollIndicator={false}
           >
-            {/* Section: Library */}
-            <Text style={styles.settingsCategoryLabel}>Library</Text>
-            <View style={styles.settingsCardGroup}>
-              <View style={styles.settingsRow}>
-                <View style={styles.settingsRowTextCol}>
-                  <Text style={styles.settingsRowTitle}>Photos</Text>
-                </View>
-                <Text style={styles.settingsRowValue}>
-                  {albumsContent?.allDisplayImages.length ?? 0}
-                </Text>
-              </View>
-              {unnamedPeopleCount > 0 && (
-                <>
-                  <View style={styles.settingsRowDivider} />
-                  <TouchableOpacity
-                    style={styles.settingsRow}
-                    activeOpacity={0.7}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Review ${unnamedPeopleCount} unnamed people`}
-                    onPress={() => {
-                      setSettingsOpen(false);
-                      setSearchQuery('unnamed');
-                      handleOpenSearchScreen();
-                    }}
-                  >
-                    <View style={styles.settingsRowTextCol}>
-                      <Text style={styles.settingsRowTitle}>Unnamed people</Text>
-                    </View>
-                    <View style={styles.settingsSheetRowTrailing}>
-                      <Text style={styles.settingsRowValue}>{unnamedPeopleCount}</Text>
-                      <Text style={styles.menuRowChevron}>›</Text>
-                    </View>
-                  </TouchableOpacity>
-                </>
-              )}
-            </View>
-
             {/* Section: Permissions */}
             <Text style={styles.settingsCategoryLabel}>Permissions</Text>
             <View style={styles.settingsCardGroup}>
@@ -4810,6 +4975,42 @@ function GalleryMain() {
                 </View>
                 <Text style={styles.settingsRowValue}>{APP_VERSION}</Text>
               </View>
+              <View style={styles.settingsRowDivider} />
+              <View style={styles.settingsRow}>
+                <View style={styles.settingsRowTextCol}>
+                  <Text style={styles.settingsRowTitle}>In-app updates</Text>
+                  <Text style={styles.settingsRowSummary}>
+                    Check for new versions automatically
+                  </Text>
+                </View>
+                <Switch
+                  value={inAppUpdatesEnabled}
+                  onValueChange={v => {
+                    void handleToggleInAppUpdates(v);
+                  }}
+                  trackColor={{ false: colors.surfaceInset, true: colors.accent }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+              <View style={styles.settingsRowDivider} />
+              <TouchableOpacity
+                style={styles.settingsRow}
+                activeOpacity={0.7}
+                disabled={isCheckingUpdate}
+                accessibilityRole="button"
+                accessibilityLabel="Check for updates"
+                onPress={() => {
+                  void runUpdateCheck(true);
+                }}
+              >
+                <View style={styles.settingsRowTextCol}>
+                  <Text style={styles.settingsRowTitle}>Check for updates</Text>
+                  {manualUpdateStatus && (
+                    <Text style={styles.settingsRowSummary}>{manualUpdateStatus}</Text>
+                  )}
+                </View>
+                <Text style={styles.menuRowChevron}>›</Text>
+              </TouchableOpacity>
               <View style={styles.settingsRowDivider} />
               <TouchableOpacity
                 style={styles.settingsRow}
@@ -4928,6 +5129,32 @@ function GalleryMain() {
           </ScrollView>
         </View>
       )}
+
+      <UpdateModal
+        visible={updateModalOpen}
+        info={updateInfo}
+        phase={updatePhase}
+        progress={updateProgress}
+        errorMessage={updateError}
+        onDownloadAndInstall={() => {
+          void handleDownloadAndInstall();
+        }}
+        onCancelDownload={() => {
+          AppUpdaterBridge.cancelDownload();
+        }}
+        onOpenInstallSettings={() => {
+          void AppUpdaterBridge.openInstallPermissionSettings();
+        }}
+        onRetryInstall={() => {
+          if (downloadedApkPathRef.current && updateInfo) {
+            void launchDownloadedInstall(downloadedApkPathRef.current, updateInfo.latestVersionCode);
+          }
+        }}
+        onDismiss={() => setUpdateModalOpen(false)}
+        onSkipVersion={() => {
+          void handleSkipUpdateVersion();
+        }}
+      />
     </View>
   );
 }
