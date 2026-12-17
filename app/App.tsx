@@ -667,6 +667,7 @@ type PersonGridCardProps = {
   cardWidth: number;
   cardHeight: number;
   onSelect: (p: Person, rect?: SharedRect | null) => void;
+  onThumbError?: (p: Person) => void;
 };
 
 const PersonGridCard = React.memo(function PersonGridCard({
@@ -676,10 +677,12 @@ const PersonGridCard = React.memo(function PersonGridCard({
   cardWidth,
   cardHeight,
   onSelect,
+  onThumbError,
 }: PersonGridCardProps) {
   const cardRef = useRef<any>(null);
-  const [thumbFailed, setThumbFailed] = useState(false);
-  const effectiveThumb = !thumbFailed && thumb ? thumb : fallbackThumb;
+  const [failedUris, setFailedUris] = useState<Record<string, true>>({});
+  const primaryThumb = thumb && !failedUris[thumb] ? thumb : undefined;
+  const effectiveThumb = primaryThumb || (fallbackThumb && !failedUris[fallbackThumb] ? fallbackThumb : undefined);
   return (
     <View style={[styles.personGridItem, { width: cardWidth }]}>
       <SharedElement name={`person-card-${item.id}`}>
@@ -699,8 +702,9 @@ const PersonGridCard = React.memo(function PersonGridCard({
               resizeMode="cover"
               fadeDuration={0}
               onError={() => {
-                if (!thumbFailed && thumb && fallbackThumb && thumb !== fallbackThumb) {
-                  setThumbFailed(true);
+                setFailedUris(prev => (prev[effectiveThumb] ? prev : { ...prev, [effectiveThumb]: true }));
+                if (effectiveThumb === thumb) {
+                  onThumbError?.(item);
                 }
               }}
             />
@@ -789,6 +793,7 @@ function GalleryMain() {
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const thumbsRef = useRef<Record<string, string>>({});
+  const refreshingThumbsRef = useRef<Set<string>>(new Set());
   const stopIndexingRef = useRef(false);
   const isIndexingRunningRef = useRef(false);
   const resumeNeededRef = useRef(false);
@@ -1808,8 +1813,14 @@ function GalleryMain() {
         if (cachedThumbs) {
           const parsed = JSON.parse(cachedThumbs);
           if (parsed && typeof parsed === 'object') {
-            thumbsRef.current = { ...parsed, ...thumbsRef.current };
-            setThumbs(prev => ({ ...parsed, ...prev }));
+            const valid: Record<string, string> = {};
+            for (const [k, v] of Object.entries(parsed)) {
+              if (typeof v === 'string' && !v.includes('/cache/face_thumbs/')) {
+                valid[k] = v;
+              }
+            }
+            thumbsRef.current = { ...valid, ...thumbsRef.current };
+            setThumbs(prev => ({ ...valid, ...prev }));
           }
         }
       } catch (e) {
@@ -1921,6 +1932,25 @@ function GalleryMain() {
       .map(p => ({ ...p, photos: p.photos.filter(ph => !trashedSet.has(ph.imageId)) }))
       .filter(p => p.photos.length > 0);
   }, [dbPeople, state, trashedPhotos]);
+
+  const refreshPersonThumb = useCallback(async (person: Person) => {
+    if (refreshingThumbsRef.current.has(person.id)) return;
+    const anchor = person.photos.find(ph => `${ph.imageId}:${ph.faceIndex}` === person.id) ?? person.photos[0];
+    if (!anchor) return;
+    refreshingThumbsRef.current.add(person.id);
+    try {
+      const uri = await GalleryNative.cropThumbnail(anchor.imageId, pad(anchor.bbox), 480);
+      if (uri) {
+        thumbsRef.current[person.id] = uri;
+        setThumbs(prev => ({ ...prev, [person.id]: uri }));
+        GalleryNative.writeText('thumbs.json', JSON.stringify(thumbsRef.current)).catch(() => {});
+      }
+    } catch {
+      // Keep fallback placeholder if re-crop fails
+    } finally {
+      refreshingThumbsRef.current.delete(person.id);
+    }
+  }, []);
 
   // Load avatar thumbnails gently without clogging the JS bridge or freezing UI
   useEffect(() => {
@@ -2846,9 +2876,10 @@ function GalleryMain() {
         cardWidth={personCardWidth}
         cardHeight={personCardHeight}
         onSelect={openPersonWithMorph}
+        onThumbError={refreshPersonThumb}
       />
     ),
-    [thumbs, photoMetaMap, personCardWidth, personCardHeight, openPersonWithMorph]
+    [thumbs, photoMetaMap, personCardWidth, personCardHeight, openPersonWithMorph, refreshPersonThumb]
   );
 
   const ambiguousPair = useMemo(
@@ -3926,6 +3957,7 @@ function GalleryMain() {
                           style={styles.creatureNameCardThumb}
                           resizeMode="cover"
                           fadeDuration={0}
+                          onError={() => refreshPersonThumb(selectedPerson)}
                         />
                       ) : (
                         <View style={[styles.creatureNameCardThumb, styles.avatarPlaceholder]}>
@@ -4126,6 +4158,7 @@ function GalleryMain() {
                         style={{ width: 28, height: 28, borderRadius: 14 }}
                         resizeMode="cover"
                         fadeDuration={0}
+                        onError={() => refreshPersonThumb(selectedPerson)}
                       />
                     ) : (
                       <View
