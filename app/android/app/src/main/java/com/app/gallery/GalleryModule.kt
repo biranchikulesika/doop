@@ -1030,7 +1030,7 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       maxEdge: Int
   ): WritableMap {
     try {
-      val thumbsDir = java.io.File(ctx.cacheDir, "face_thumbs").apply { mkdirs() }
+      val thumbsDir = java.io.File(ctx.filesDir, "face_thumbs").apply { mkdirs() }
       val targetMaxEdge = if (maxEdge <= 0) 256 else minOf(maxEdge, 1024)
       val fileName = "face_${id.toLong()}_${left}_${top}_${right}_${bottom}_$targetMaxEdge.jpg"
       val cachedFile = java.io.File(thumbsDir, fileName)
