@@ -28,7 +28,7 @@ Doop is an offline-first photo gallery for Android. Every scan, face group, and 
 ## Codebase at a Glance
 
 ```text
-face-gallery/
+doop/
 ├── app/                        # React Native app, Android native code, and Vite web preview
 │   ├── App.tsx                 # Main gallery interface and indexing flow
 │   ├── src/
@@ -47,7 +47,7 @@ face-gallery/
 ├── scripts/                    # Release manifest generator and signer
 ├── docs/                       # Architecture, design rules, and release guides
 ├── doop.ipynb                  # Interactive Jupyter demo of the ML pipeline
-└── demo_photos/                # Optional folder for your own demo images (ignored by Git)
+└── photo/                      # Sample demo images (extra local photos ignored by Git)
 ```
 
 ---
@@ -79,7 +79,7 @@ npx vite build                  # Web production build
 
 ### Try the ML Demo
 
-Open [doop.ipynb](doop.ipynb) in Jupyter or VS Code to see face detection, alignment, cosine-distance grouping, and labelling step by step. It works out of the box with bundled sample images, or you can drop your own photos into `demo_photos/`.
+Open [doop.ipynb](doop.ipynb) in Jupyter or VS Code to see face detection, alignment, cosine-distance grouping, and labelling step by step. It works out of the box with bundled sample images, or you can drop your own photos into `photo/`.
 
 ---
 

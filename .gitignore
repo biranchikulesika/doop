@@ -60,6 +60,13 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Demo photos (keep folder tracked, ignore user-dropped images)
-demo_photos/*
-!demo_photos/.gitkeep
+# Demo photos (track only bundled samples, ignore local test photos)
+photo/*
+!photo/.gitkeep
+!photo/sample_1.jpg
+!photo/sample_2.jpg
+!photo/sample_3.jpg
+!photo/sample_4.jpg
+!photo/sample_5.jpg
+!photo/sample_6.jpg
+!photo/sample_7.jpg
