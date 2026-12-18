@@ -132,6 +132,28 @@ export async function releaseSessions(): Promise<void> {
   await performRelease();
 }
 
+const REC_CROP_FLOATS = 3 * 112 * 112;
+let recSupportsBatch: boolean | null = null;
+
+async function runRecSingle(
+  rec: ort.InferenceSession,
+  crop: Float32Array,
+): Promise<Float32Array> {
+  const inputTensor = new ort.Tensor('float32', crop, [1, 3, 112, 112]);
+  let out: ort.InferenceSession.OnnxValueMapType | null = null;
+  try {
+    out = await rec.run({ [rec.inputNames[0]]: inputTensor });
+    return normalize(Float32Array.from(out[rec.outputNames[0]].data as Float32Array));
+  } finally {
+    (inputTensor as any).dispose?.();
+    if (out) {
+      for (const t of Object.values(out)) {
+        (t as any)?.dispose?.();
+      }
+    }
+  }
+}
+
 export async function facesIn(
   rgba: Uint8Array,
   width: number,
@@ -149,23 +171,45 @@ export async function facesIn(
       (blob, iw, ih) => runDetector(det, blob, iw, ih),
     );
 
-    const faces: Face[] = [];
-    for (const b of boxes) {
-      const crop = alignCrop(rgba, width, height, b.kps);
-      const inputTensor = new ort.Tensor('float32', crop, [1, 3, 112, 112]);
+    if (boxes.length === 0) return [];
+    const crops = boxes.map(b => alignCrop(rgba, width, height, b.kps));
+
+    if (boxes.length > 1 && recSupportsBatch !== false) {
+      const batched = new Float32Array(boxes.length * REC_CROP_FLOATS);
+      for (let i = 0; i < crops.length; i++) {
+        batched.set(crops[i], i * REC_CROP_FLOATS);
+      }
+      const batchTensor = new ort.Tensor('float32', batched, [boxes.length, 3, 112, 112]);
       let out: ort.InferenceSession.OnnxValueMapType | null = null;
       try {
-        out = await rec.run({ [rec.inputNames[0]]: inputTensor });
-        const embedding = normalize(Float32Array.from(out[rec.outputNames[0]].data as Float32Array));
-        faces.push({ bbox: b.bbox, score: b.score, kps: b.kps, embedding });
+        out = await rec.run({ [rec.inputNames[0]]: batchTensor });
+        const raw = out[rec.outputNames[0]].data as Float32Array;
+        const dim = Math.floor(raw.length / boxes.length);
+        recSupportsBatch = true;
+        return boxes.map((b, i) => ({
+          bbox: b.bbox,
+          score: b.score,
+          kps: b.kps,
+          embedding: normalize(Float32Array.from(raw.subarray(i * dim, (i + 1) * dim))),
+        }));
+      } catch {
+        // Model exported with static batch=1; remember and fall back to per-face inference.
+        recSupportsBatch = false;
       } finally {
-        (inputTensor as any).dispose?.();
+        (batchTensor as any).dispose?.();
         if (out) {
           for (const t of Object.values(out)) {
             (t as any)?.dispose?.();
           }
         }
       }
+    }
+
+    const faces: Face[] = [];
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      const embedding = await runRecSingle(rec, crops[i]);
+      faces.push({ bbox: b.bbox, score: b.score, kps: b.kps, embedding });
     }
     return faces;
   } finally {
@@ -631,6 +675,155 @@ export async function detectScene(
         } catch {
           // ignore
         }
+      }
+    }
+  }
+}
+
+export const CLIP_MODEL_ID = 'clip_vit_b32_v1';
+const CLIP_VISION_MODEL = 'clip_vision_v1.onnx';
+const CLIP_TEXT_MODEL = 'clip_text_v1.onnx';
+const CLIP_TOKENIZER_FILE = 'clip_tokenizer.json';
+const CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073];
+const CLIP_STD = [0.26862954, 0.26130258, 0.27577711];
+
+let clipVisionPromise: Promise<ort.InferenceSession | null> | null = null;
+let clipTextPromise: Promise<ort.InferenceSession | null> | null = null;
+let clipTokenizerPromise: Promise<import('./clipTokenizer').ClipTokenizer | null> | null = null;
+
+async function getClipVisionSession(): Promise<ort.InferenceSession | null> {
+  if (!clipVisionPromise) {
+    clipVisionPromise = (async () => {
+      try {
+        const path = Platform.OS === 'android'
+          ? await GalleryNative.getModelPath(CLIP_VISION_MODEL)
+          : assetUri(CLIP_VISION_MODEL);
+        return await ort.InferenceSession.create(path, {
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          executionMode: 'sequential',
+          graphOptimizationLevel: 'all',
+          enableCpuMemArena: true,
+          enableMemPattern: true,
+        });
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return clipVisionPromise;
+}
+
+async function getClipTextSession(): Promise<ort.InferenceSession | null> {
+  if (!clipTextPromise) {
+    clipTextPromise = (async () => {
+      try {
+        const path = Platform.OS === 'android'
+          ? await GalleryNative.getModelPath(CLIP_TEXT_MODEL)
+          : assetUri(CLIP_TEXT_MODEL);
+        return await ort.InferenceSession.create(path, {
+          intraOpNumThreads: 2,
+          interOpNumThreads: 1,
+          executionMode: 'sequential',
+          graphOptimizationLevel: 'all',
+          enableCpuMemArena: true,
+          enableMemPattern: true,
+        });
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return clipTextPromise;
+}
+
+async function getClipTokenizer(): Promise<import('./clipTokenizer').ClipTokenizer | null> {
+  if (!clipTokenizerPromise) {
+    clipTokenizerPromise = (async () => {
+      try {
+        const text = await GalleryNative.readModelText(CLIP_TOKENIZER_FILE);
+        if (!text) return null;
+        const { createClipTokenizer } = require('./clipTokenizer');
+        return createClipTokenizer(text);
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return clipTokenizerPromise;
+}
+
+/**
+ * Encodes an RGBA image frame into an L2-normalized 512-d CLIP embedding (`clip_vision_v1.onnx`).
+ */
+export async function encodeClipImage(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+): Promise<Float32Array | null> {
+  const session = await getClipVisionSession();
+  if (!session || width <= 0 || height <= 0) return null;
+
+  const SIZE = 224;
+  const blob = new Float32Array(3 * SIZE * SIZE);
+  const plane = SIZE * SIZE;
+  // Shortest-side resize + center crop (matches OpenAI CLIP preprocess)
+  const cropSize = Math.min(width, height);
+  const x0 = Math.floor((width - cropSize) / 2);
+  const y0 = Math.floor((height - cropSize) / 2);
+
+  for (let dy = 0; dy < SIZE; dy++) {
+    const sy = Math.min(height - 1, y0 + Math.floor((dy / SIZE) * cropSize));
+    const srcRow = sy * width;
+    for (let dx = 0; dx < SIZE; dx++) {
+      const sx = Math.min(width - 1, x0 + Math.floor((dx / SIZE) * cropSize));
+      const si = (srcRow + sx) * 4;
+      const di = dy * SIZE + dx;
+      blob[di] = (rgba[si] / 255 - CLIP_MEAN[0]) / CLIP_STD[0];
+      blob[plane + di] = (rgba[si + 1] / 255 - CLIP_MEAN[1]) / CLIP_STD[1];
+      blob[2 * plane + di] = (rgba[si + 2] / 255 - CLIP_MEAN[2]) / CLIP_STD[2];
+    }
+  }
+
+  const inputTensor = new ort.Tensor('float32', blob, [1, 3, SIZE, SIZE]);
+  let out: ort.InferenceSession.OnnxValueMapType | null = null;
+  try {
+    out = await session.run({ [session.inputNames[0]]: inputTensor });
+    const raw = out[session.outputNames[0]]?.data as Float32Array | undefined;
+    if (!raw || raw.length === 0) return null;
+    return normalize(Float32Array.from(raw));
+  } finally {
+    (inputTensor as any).dispose?.();
+    if (out) {
+      for (const t of Object.values(out)) {
+        (t as any)?.dispose?.();
+      }
+    }
+  }
+}
+
+/**
+ * Encodes a natural-language search query into an L2-normalized 512-d CLIP text embedding (`clip_text_v1.onnx`).
+ */
+export async function encodeClipText(query: string): Promise<Float32Array | null> {
+  const trimmed = query.trim();
+  if (!trimmed) return null;
+  const [session, tokenizer] = await Promise.all([getClipTextSession(), getClipTokenizer()]);
+  if (!session || !tokenizer) return null;
+
+  const ids = tokenizer.encode(trimmed, 77);
+  const inputTensor = new ort.Tensor('int64', ids, [1, 77]);
+  let out: ort.InferenceSession.OnnxValueMapType | null = null;
+  try {
+    out = await session.run({ [session.inputNames[0]]: inputTensor });
+    const raw = out[session.outputNames[0]]?.data as Float32Array | undefined;
+    if (!raw || raw.length === 0) return null;
+    return normalize(Float32Array.from(raw));
+  } finally {
+    (inputTensor as any).dispose?.();
+    if (out) {
+      for (const t of Object.values(out)) {
+        (t as any)?.dispose?.();
       }
     }
   }

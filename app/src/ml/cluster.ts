@@ -319,9 +319,54 @@ export function averageLinkage(
   return linkage(m, threshold);
 }
 
+const LARGE_GALLERY_LEADER_CUTOFF = 1500;
+
+/**
+ * O(n * k) centroid-leader clustering for very large face sets where an O(n^2)
+ * distance matrix would risk OOM or multi-second stalls.
+ */
+function clusterFacesLeader(embeddings: Float32Array[], threshold: number): Cluster[] {
+  const centroids: Float32Array[] = [];
+  const members: Cluster[] = [];
+  for (let i = 0; i < embeddings.length; i++) {
+    const emb = embeddings[i];
+    let bestC = -1;
+    let bestD = threshold;
+    for (let ci = 0; ci < centroids.length; ci++) {
+      const d = cosineDistance(emb, centroids[ci]);
+      if (d <= bestD) {
+        bestD = d;
+        bestC = ci;
+      }
+    }
+    if (bestC >= 0) {
+      const list = members[bestC];
+      const prevN = list.length;
+      list.push(i);
+      const cEmb = centroids[bestC];
+      let normSq = 0;
+      for (let k = 0; k < cEmb.length; k++) {
+        const v = (cEmb[k] * prevN + emb[k]) / (prevN + 1);
+        cEmb[k] = v;
+        normSq += v * v;
+      }
+      const invNorm = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 1;
+      for (let k = 0; k < cEmb.length; k++) cEmb[k] *= invNorm;
+    } else {
+      centroids.push(Float32Array.from(emb));
+      members.push([i]);
+    }
+  }
+  members.sort((p, q) => q.length - p.length || p[0] - q[0]);
+  return members;
+}
+
 /** Clustering wrapper for normalized face embeddings (sync). */
 export function clusterFaces(embeddings: Float32Array[], threshold: number): Cluster[] {
   if (embeddings.length === 0) return [];
+  if (embeddings.length > LARGE_GALLERY_LEADER_CUTOFF) {
+    return clusterFacesLeader(embeddings, threshold);
+  }
   return linkage(buildDistanceMatrix(embeddings), threshold);
 }
 
@@ -341,6 +386,9 @@ export async function clusterFacesAsync(
     if (nativeResult) return nativeResult;
   } catch {
     // Fall back to time-sliced JS clustering if native path is unavailable.
+  }
+  if (embeddings.length > LARGE_GALLERY_LEADER_CUTOFF) {
+    return clusterFacesLeader(embeddings, threshold);
   }
   const m = await buildDistanceMatrixAsync(embeddings, budgetMs);
   return linkageAsync(m, threshold, budgetMs);

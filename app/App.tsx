@@ -34,7 +34,7 @@ import {
 
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { GalleryNative, type GalleryImage } from './src/native/gallery';
-import { facesIn, detectPets, detectObjects, detectExpression, detectScene, releaseSessions } from './src/ml/ort';
+import { facesIn, detectPets, detectObjects, detectExpression, detectScene, encodeClipImage, encodeClipText, CLIP_MODEL_ID, releaseSessions } from './src/ml/ort';
 import { parseSearchQuery } from './src/index/smartSearch';
 import { type ViewerFacePerson } from './src/components/MediaViewer';
 import { ZoomableMediaGrid } from './src/components/ZoomableMediaGrid';
@@ -409,15 +409,23 @@ function groupMediaByDate(
             !cur.dateTaken ||
             !prev.dateTaken ||
             (cur.location || '') !== (first.location || '') ||
-            Math.abs(prev.dateTaken - cur.dateTaken) > 1500
+            Math.abs(prev.dateTaken - cur.dateTaken) > 2500
           ) {
             break;
           }
           stack.push(cur);
           j++;
         }
+        let best = first;
+        if (stack.length > 1) {
+          for (const candidate of stack) {
+            const cPx = (candidate.width ?? 0) * (candidate.height ?? 0);
+            const bPx = (best.width ?? 0) * (best.height ?? 0);
+            if (cPx > bPx) best = candidate;
+          }
+        }
         displayPhotos.push(
-          stack.length > 1 ? { ...first, burstCount: stack.length, burstItems: stack } : first
+          stack.length > 1 ? { ...best, burstCount: stack.length, burstItems: stack } : first
         );
         i = j;
       }
@@ -666,7 +674,10 @@ type PersonGridCardProps = {
   fallbackThumb?: string;
   cardWidth: number;
   cardHeight: number;
+  selected?: boolean;
+  selectionActive?: boolean;
   onSelect: (p: Person, rect?: SharedRect | null) => void;
+  onLongPress?: (p: Person) => void;
   onThumbError?: (p: Person) => void;
 };
 
@@ -676,7 +687,10 @@ const PersonGridCard = React.memo(function PersonGridCard({
   fallbackThumb,
   cardWidth,
   cardHeight,
+  selected,
+  selectionActive,
   onSelect,
+  onLongPress,
   onThumbError,
 }: PersonGridCardProps) {
   const cardRef = useRef<any>(null);
@@ -688,9 +702,19 @@ const PersonGridCard = React.memo(function PersonGridCard({
       <SharedElement name={`person-card-${item.id}`}>
         <TouchableOpacity
           ref={cardRef}
-          style={[styles.avatarContainer, { width: cardWidth, height: cardHeight }]}
+          style={[
+            styles.avatarContainer,
+            { width: cardWidth, height: cardHeight },
+            selected && { borderWidth: 2, borderColor: colors.accent },
+          ]}
           activeOpacity={0.8}
+          onLongPress={() => onLongPress?.(item)}
+          delayLongPress={280}
           onPress={async e => {
+            if (selectionActive) {
+              onSelect(item, null);
+              return;
+            }
             const rect = await measureElementRect(e?.currentTarget || cardRef.current, 16);
             onSelect(item, rect);
           }}
@@ -749,6 +773,7 @@ function GalleryMain() {
   const [petImageIds, setPetImageIds] = useState<number[]>([]);
   const [eventCollections, setEventCollections] = useState<Array<{ id: number; title: string; mediaIds: number[] }>>([]);
   const [duplicateMediaIds, setDuplicateMediaIds] = useState<number[]>([]);
+  const [hiddenIds, setHiddenIds] = useState<Set<number>>(() => new Set());
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -763,6 +788,11 @@ function GalleryMain() {
       .then(() => GalleryNative.getCollectionsDb())
       .then(cols => {
         if (Array.isArray(cols)) setEventCollections(cols);
+      })
+      .catch(() => {});
+    GalleryNative.getHiddenMediaIdsDb()
+      .then(ids => {
+        if (Array.isArray(ids) && ids.length > 0) setHiddenIds(new Set(ids));
       })
       .catch(() => {});
     GalleryNative.getDuplicateGroupsDb()
@@ -813,33 +843,49 @@ function GalleryMain() {
   const [personSearchDraft, setPersonSearchDraft] = useState('');
   const [personSearchPills, setPersonSearchPills] = useState<string[]>([]);
   const [obsMatchesByTerm, setObsMatchesByTerm] = useState<Record<string, Set<number>>>({});
+  const [clipMatchIds, setClipMatchIds] = useState<Set<number>>(new Set());
 
   useEffect(() => {
     const q = (personSearchPills.length > 0 ? personSearchPills.join(' ') : searchQuery).trim();
     if (Platform.OS !== 'android' || q.length < 2) {
       setObsMatchesByTerm(prev => (Object.keys(prev).length === 0 ? prev : {}));
+      setClipMatchIds(prev => (prev.size === 0 ? prev : new Set()));
       return;
     }
     const { tokenGroups } = parseSearchQuery(q);
     const uniqueTerms = Array.from(new Set(tokenGroups.flat())).filter(t => t.length >= 2);
-    if (uniqueTerms.length === 0) {
-      setObsMatchesByTerm(prev => (Object.keys(prev).length === 0 ? prev : {}));
-      return;
-    }
     let cancelled = false;
-    Promise.all(
-      uniqueTerms.map(async term => {
-        const ids = await GalleryNative.searchObservationsDb(term).catch(() => []);
-        return [term, new Set(Array.isArray(ids) ? ids : [])] as const;
-      })
-    )
-      .then(entries => {
-        if (cancelled) return;
-        const next: Record<string, Set<number>> = {};
-        for (const [term, set] of entries) next[term] = set;
-        setObsMatchesByTerm(next);
-      })
-      .catch(() => {});
+    if (uniqueTerms.length > 0) {
+      Promise.all(
+        uniqueTerms.map(async term => {
+          const ids = await GalleryNative.searchObservationsDb(term).catch(() => []);
+          return [term, new Set(Array.isArray(ids) ? ids : [])] as const;
+        })
+      )
+        .then(entries => {
+          if (cancelled) return;
+          const next: Record<string, Set<number>> = {};
+          for (const [term, set] of entries) next[term] = set;
+          setObsMatchesByTerm(next);
+        })
+        .catch(() => {});
+    } else {
+      setObsMatchesByTerm(prev => (Object.keys(prev).length === 0 ? prev : {}));
+    }
+
+    // P1 (Immich-inspired): On-device CLIP semantic search
+    if (personSearchPills.length === 0 && q.length >= 3) {
+      encodeClipText(q)
+        .then(async vec => {
+          if (cancelled || !vec) return;
+          const hits = await GalleryNative.searchMediaByEmbeddingDb(CLIP_MODEL_ID, vec, 120, 0.22).catch(() => []);
+          if (cancelled) return;
+          setClipMatchIds(new Set(hits.map(h => h.mediastoreId)));
+        })
+        .catch(() => {});
+    } else {
+      setClipMatchIds(prev => (prev.size === 0 ? prev : new Set()));
+    }
     return () => {
       cancelled = true;
     };
@@ -1183,11 +1229,21 @@ function GalleryMain() {
   const [personHeaderHeight, setPersonHeaderHeight] = useState(0);
   const [personMenuOpen, setPersonMenuOpen] = useState(false);
   const [mergePickerOpen, setMergePickerOpen] = useState(false);
-  const [personSelectMode, setPersonSelectMode] = useState(false);
+  const [mergeSearchDraft, setMergeSearchDraft] = useState('');
+  const [personMergeHistory, setPersonMergeHistory] = useState<
+    Array<{ id: number; sourceUid: string; sourceName?: string; faceCount: number; mergedAtMs: number }>
+  >([]);
+  const [unmergePickerOpen, setUnmergePickerOpen] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    destructive?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
   const [multiSelectActive, setMultiSelectActive] = useState(false);
   const [selectedMediaIds, setSelectedMediaIds] = useState<Set<number>>(() => new Set());
   const [multiSelectMoreOpen, setMultiSelectMoreOpen] = useState(false);
-  const [, setRemovedPersonPhotos] = useState<Record<string, Set<number>>>({});
   const [slideshowIndex, setSlideshowIndex] = useState(0);
   const slideCrossfade = useRef(new Animated.Value(0)).current;
 
@@ -1197,7 +1253,7 @@ function GalleryMain() {
       setSlideshowIndex(0);
       setPersonMenuOpen(false);
       setMergePickerOpen(false);
-      setPersonSelectMode(false);
+      setUnmergePickerOpen(false);
       setPersonSearchBarOpen(false);
       setPersonSearchDraft('');
       setPersonSearchPills([]);
@@ -1551,6 +1607,7 @@ function GalleryMain() {
                 let faces: Awaited<ReturnType<typeof facesIn>> = [];
                 if ((g as any).mediaType === 'video') {
                   const frames = await GalleryNative.extractVideoFrames(g.id, 1, 60, 640);
+                  let videoClipSaved = false;
                   for (const frame of frames) {
                     while (isScrollingRef.current && !stopIndexingRef.current) {
                       await new Promise(r => setTimeout(r, 120));
@@ -1559,6 +1616,13 @@ function GalleryMain() {
                     const bin = atob(frame.rgbaBase64);
                     const rgba = new Uint8Array(bin.length);
                     for (let k = 0; k < bin.length; k++) rgba[k] = bin.charCodeAt(k);
+                    if (!videoClipSaved) {
+                      videoClipSaved = true;
+                      const clipVec = await encodeClipImage(rgba, frame.width, frame.height).catch(() => null);
+                      if (clipVec) {
+                        await GalleryNative.saveMediaEmbeddingDb(g.id, CLIP_MODEL_ID, clipVec).catch(() => {});
+                      }
+                    }
                     const frameFaces = await facesIn(rgba, frame.width, frame.height);
                     for (const ff of frameFaces) {
                       // Deduplicate nearly identical face embeddings within the same video
@@ -1608,6 +1672,10 @@ function GalleryMain() {
                     }
                     await GalleryNative.computeDHashDb(g.id).catch(() => '');
                     void GalleryNative.getMetadata(g.id).catch(() => {});
+                  }
+                  const clipVec = await encodeClipImage(rgba, width, height).catch(() => null);
+                  if (clipVec) {
+                    await GalleryNative.saveMediaEmbeddingDb(g.id, CLIP_MODEL_ID, clipVec).catch(() => {});
                   }
                 }
                 await GalleryNative.saveFaceObservationsDb(
@@ -2235,13 +2303,15 @@ function GalleryMain() {
         if (q === 'portraits') return list.filter(item => (faceCountByImage.get(item.id) || 0) === 1);
         return list.filter(item => (faceCountByImage.get(item.id) || 0) === 0);
       }
-      const { dateRange, tokenGroups } = parseSearchQuery(q);
-      if (!dateRange && tokenGroups.length === 0) return [];
+      const { dateRange, tokenGroups, mediaTypeFilter } = parseSearchQuery(q);
+      if (!dateRange && !mediaTypeFilter && tokenGroups.length === 0) return [];
       return list.filter(item => {
+        if (mediaTypeFilter && (item.mediaType ?? 'image') !== mediaTypeFilter) return false;
         if (dateRange) {
           const dt = item.dateTaken ?? 0;
           if (dt < dateRange.startMs || dt > dateRange.endMs) return false;
         }
+        if (clipMatchIds.has(item.id)) return true;
         const names = photoIdToNames.get(item.id) || [];
         const loc = (item.location || '').toLowerCase();
         for (const group of tokenGroups) {
@@ -2256,7 +2326,7 @@ function GalleryMain() {
         return true;
       });
     },
-    [allPeople, favorites, photoIdToNames, obsMatchesByTerm]
+    [allPeople, favorites, photoIdToNames, obsMatchesByTerm, clipMatchIds]
   );
 
   const filteredPictures = useMemo<
@@ -2398,6 +2468,32 @@ function GalleryMain() {
 
     setSavingLabel(true);
     try {
+      const existingMatch = trimmed
+        ? allPeople.find(
+            p => p.id !== targetId && p.name && p.name.trim().toLowerCase() === trimmed.toLowerCase(),
+          )
+        : undefined;
+
+      if (existingMatch) {
+        setSavingLabel(false);
+        setConfirmDialog({
+          title: `Merge into ${existingMatch.name}?`,
+          message: `A group named "${existingMatch.name}" already exists. Combine all ${targetPerson.photos.length} items into it? You can unmerge later.`,
+          confirmLabel: 'Merge',
+          onConfirm: async () => {
+            if (Platform.OS === 'android') {
+              await GalleryNative.resolvePersonMatchDb(existingMatch.id, targetId, 'same');
+              const freshPeople = await GalleryNative.getPeopleFromDb();
+              setDbPeople(freshPeople);
+            } else if (state) {
+              const next = await resolvePersonMatch(state, existingMatch, targetPerson, 'same');
+              setState(next);
+            }
+          },
+        });
+        return;
+      }
+
       if (Platform.OS === 'android') {
         await GalleryNative.setPersonNameDb(targetId, trimmed);
         const freshPeople = await GalleryNative.getPeopleFromDb();
@@ -2495,7 +2591,7 @@ function GalleryMain() {
       if ('photos' in item) return item.photos || [];
       return [item as MediaItem];
     };
-    const items = flatten(filteredPictures).filter(p => !trashedIds.has(p.id));
+    const items = flatten(filteredPictures).filter(p => !trashedIds.has(p.id) && !hiddenIds.has(p.id));
     const mapped = items.map(item => ({
       id: item.id,
       uri: item.uri,
@@ -2513,7 +2609,7 @@ function GalleryMain() {
       if (db !== da) return db - da;
       return b.id - a.id;
     });
-  }, [filteredPictures, trashedIds]);
+  }, [filteredPictures, trashedIds, hiddenIds]);
 
   const picturesSectionItems = useMemo(() => {
     const w = winWidth > 0 ? winWidth : SCREEN_WIDTH;
@@ -2867,6 +2963,90 @@ function GalleryMain() {
     });
   }, [albumTransition]);
 
+  const [personMultiSelectActive, setPersonMultiSelectActive] = useState(false);
+  const [selectedPersonIds, setSelectedPersonIds] = useState<Set<string>>(new Set());
+
+  const handlePersonLongPress = useCallback((p: Person) => {
+    setPersonMultiSelectActive(true);
+    setSelectedPersonIds(prev => {
+      const next = new Set(prev);
+      next.add(p.id);
+      return next;
+    });
+  }, []);
+
+  const handlePersonCardPress = useCallback(
+    (p: Person, rect?: SharedRect | null) => {
+      if (personMultiSelectActive) {
+        setSelectedPersonIds(prev => {
+          const next = new Set(prev);
+          if (next.has(p.id)) next.delete(p.id);
+          else next.add(p.id);
+          if (next.size === 0) setPersonMultiSelectActive(false);
+          return next;
+        });
+        return;
+      }
+      openPersonWithMorph(p, rect);
+    },
+    [personMultiSelectActive, openPersonWithMorph]
+  );
+
+  const handleMergeSelectedPeople = useCallback(() => {
+    const ids = Array.from(selectedPersonIds);
+    if (ids.length < 2) return;
+    const selectedList = allPeople.filter(p => selectedPersonIds.has(p.id));
+    selectedList.sort((a, b) => {
+      const aNamed = a.name ? 1 : 0;
+      const bNamed = b.name ? 1 : 0;
+      if (aNamed !== bNamed) return bNamed - aNamed;
+      return b.photos.length - a.photos.length;
+    });
+    const primary = selectedList[0];
+    if (!primary) return;
+
+    setConfirmDialog({
+      title: `Merge ${selectedList.length} face groups?`,
+      message: `All selected groups will be combined into "${primary.name || 'Unnamed'}". You can unmerge them later.`,
+      confirmLabel: 'Merge',
+      onConfirm: async () => {
+        if (Platform.OS === 'android') {
+          for (let i = 1; i < selectedList.length; i++) {
+            await GalleryNative.resolvePersonMatchDb(primary.id, selectedList[i].id, 'same');
+          }
+          const freshPeople = await GalleryNative.getPeopleFromDb();
+          setDbPeople(freshPeople);
+        } else if (state) {
+          let cur = state;
+          for (let i = 1; i < selectedList.length; i++) {
+            cur = await resolvePersonMatch(cur, primary, selectedList[i], 'same');
+          }
+          setState(cur);
+        }
+        setPersonMultiSelectActive(false);
+        setSelectedPersonIds(new Set());
+      },
+    });
+  }, [selectedPersonIds, allPeople, state]);
+
+  useEffect(() => {
+    if (!selectedPerson || Platform.OS !== 'android') {
+      setPersonMergeHistory([]);
+      return;
+    }
+    let cancelled = false;
+    GalleryNative.getPersonMergeHistoryDb(selectedPerson.id)
+      .then(hist => {
+        if (!cancelled) setPersonMergeHistory(Array.isArray(hist) ? hist : []);
+      })
+      .catch(() => {
+        if (!cancelled) setPersonMergeHistory([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPerson]);
+
   const renderPersonItem = useCallback(
     ({ item }: { item: Person }) => (
       <PersonGridCard
@@ -2875,16 +3055,45 @@ function GalleryMain() {
         fallbackThumb={photoMetaMap.get(item.photos[0]?.imageId)?.thumbUri || photoMetaMap.get(item.photos[0]?.imageId)?.uri}
         cardWidth={personCardWidth}
         cardHeight={personCardHeight}
-        onSelect={openPersonWithMorph}
+        selected={personMultiSelectActive && selectedPersonIds.has(item.id)}
+        selectionActive={personMultiSelectActive}
+        onSelect={handlePersonCardPress}
+        onLongPress={handlePersonLongPress}
         onThumbError={refreshPersonThumb}
       />
     ),
-    [thumbs, photoMetaMap, personCardWidth, personCardHeight, openPersonWithMorph, refreshPersonThumb]
+    [thumbs, photoMetaMap, personCardWidth, personCardHeight, personMultiSelectActive, selectedPersonIds, handlePersonCardPress, handlePersonLongPress, refreshPersonThumb]
   );
 
+  const [dbAmbiguousPair, setDbAmbiguousPair] = useState<{ a: Person; b: Person; distance: number } | null>(null);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || searchQuery) {
+      setDbAmbiguousPair(null);
+      return;
+    }
+    let cancelled = false;
+    GalleryNative.getAmbiguousPairDb()
+      .then(res => {
+        if (cancelled || !res) {
+          if (!cancelled) setDbAmbiguousPair(null);
+          return;
+        }
+        const a = allPeople.find(p => p.id === res.aUid);
+        const b = allPeople.find(p => p.id === res.bUid);
+        setDbAmbiguousPair(a && b ? { a, b, distance: res.distance } : null);
+      })
+      .catch(() => {
+        if (!cancelled) setDbAmbiguousPair(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [allPeople, searchQuery]);
+
   const ambiguousPair = useMemo(
-    () => (state && !searchQuery ? findAmbiguousPair(state, allPeople) : null),
-    [state, allPeople, searchQuery]
+    () => (Platform.OS === 'android' ? (!searchQuery ? dbAmbiguousPair : null) : state && !searchQuery ? findAmbiguousPair(state, allPeople) : null),
+    [state, allPeople, searchQuery, dbAmbiguousPair]
   );
 
   const handleResolvePersonMatch = useCallback(
@@ -3085,7 +3294,7 @@ function GalleryMain() {
                           <Text style={styles.confirmBtnText}>No</Text>
                         </TouchableOpacity>
                         <TouchableOpacity
-                          style={styles.confirmBtn}
+                          style={[styles.confirmBtn, styles.confirmBtnMuted]}
                           activeOpacity={0.8}
                           onPress={() => void handleResolvePersonMatch('unsure')}
                         >
@@ -3167,6 +3376,45 @@ function GalleryMain() {
             }
             renderItem={renderPersonItem}
           />
+          {personMultiSelectActive && (
+            <View
+              pointerEvents="box-none"
+              style={[
+                styles.multiSelectBottomWrap,
+                { bottom: Math.max(bottomInset, 12) + 84 },
+              ]}
+            >
+              <View style={[styles.multiSelectBottomBar, webGlass, { paddingHorizontal: spacing.lg, gap: spacing.md }]}>
+                <Text style={styles.multiSelectTopCount}>
+                  {`${selectedPersonIds.size} selected`}
+                </Text>
+                <TouchableOpacity
+                  style={[
+                    styles.confirmBtn,
+                    selectedPersonIds.size >= 2 ? styles.confirmBtnPrimary : styles.confirmBtnMuted,
+                    { flex: 0, paddingHorizontal: spacing.lg },
+                  ]}
+                  disabled={selectedPersonIds.size < 2}
+                  activeOpacity={0.8}
+                  onPress={() => void handleMergeSelectedPeople()}
+                >
+                  <Text style={selectedPersonIds.size >= 2 ? styles.confirmBtnPrimaryText : styles.confirmBtnMutedText}>
+                    Merge
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.confirmBtn, { flex: 0, paddingHorizontal: spacing.md }]}
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    setPersonMultiSelectActive(false);
+                    setSelectedPersonIds(new Set());
+                  }}
+                >
+                  <Text style={styles.confirmBtnText}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
         </View>
 
         <View style={[styles.tabContainer, activeMainTab !== 'albums' && styles.hiddenTab]}>
@@ -3796,16 +4044,47 @@ function GalleryMain() {
                     style={styles.personOverflowItem}
                     onPress={() => {
                       setPersonMenuOpen(false);
+                      setMergeSearchDraft('');
                       setMergePickerOpen(true);
                     }}
                   >
                     <Text style={styles.personOverflowItemText}>Merge face group</Text>
                   </TouchableOpacity>
+                  {personMergeHistory.length > 0 && (
+                    <TouchableOpacity
+                      style={styles.personOverflowItem}
+                      onPress={() => {
+                        setPersonMenuOpen(false);
+                        if (personMergeHistory.length === 1) {
+                          const h = personMergeHistory[0];
+                          const targetUid = selectedPerson.id;
+                          setConfirmDialog({
+                            title: `Unmerge ${h.sourceName || 'Unnamed'}?`,
+                            message: `Separate ${h.faceCount} ${h.faceCount === 1 ? 'face' : 'faces'} back into "${h.sourceName || 'Unnamed'}"? They won't be auto-merged again.`,
+                            confirmLabel: 'Unmerge',
+                            onConfirm: async () => {
+                              await GalleryNative.unmergePersonDb(h.id);
+                              const freshPeople = await GalleryNative.getPeopleFromDb();
+                              setDbPeople(freshPeople);
+                              const updated = freshPeople.find(p => p.id === targetUid) || null;
+                              setSelectedPerson(updated);
+                            },
+                          });
+                        } else {
+                          setUnmergePickerOpen(true);
+                        }
+                      }}
+                    >
+                      <Text style={styles.personOverflowItemText}>
+                        {`Unmerge groups (${personMergeHistory.length})`}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                   <TouchableOpacity
                     style={styles.personOverflowItem}
                     onPress={() => {
                       setPersonMenuOpen(false);
-                      setPersonSelectMode(true);
+                      setMultiSelectActive(true);
                     }}
                   >
                     <Text style={styles.personOverflowItemText}>Remove items</Text>
@@ -3983,91 +4262,177 @@ function GalleryMain() {
             />
           </Animated.View>
 
-          {/* Merge face group picker modal */}
+          {/* Full-screen searchable Merge face group picker */}
           <Modal
             visible={mergePickerOpen}
-            transparent={true}
-            animationType="fade"
+            transparent={false}
+            animationType="slide"
             onRequestClose={() => setMergePickerOpen(false)}
           >
-            <View style={styles.mergeModalBackdrop}>
-              <View style={[styles.mergeModalCard, webGlass]}>
-                <Text style={styles.mergeModalTitle}>Merge face group</Text>
-                <ScrollView style={styles.mergeModalList} showsVerticalScrollIndicator={false}>
-                  {allPeople
-                    .filter(p => p.id !== selectedPerson.id)
-                    .map(p => (
-                      <TouchableOpacity
-                        key={p.id}
-                        style={styles.nameSuggestRow}
-                        activeOpacity={0.7}
-                        onPress={async () => {
-                          setMergePickerOpen(false);
-                          try {
-                            if (Platform.OS === 'android') {
-                              await GalleryNative.resolvePersonMatchDb(selectedPerson.id, p.id, 'same');
-                              await GalleryNative.clusterFromDb(THRESHOLD);
-                              const ppl = await GalleryNative.getPeopleFromDb();
-                              setDbPeople(ppl);
-                            } else if (state) {
-                              const next = await resolvePersonMatch(state, selectedPerson, p, 'same');
-                              setState(next);
-                            }
-                            closePersonWithMorph();
-                          } catch (e) {
-                            console.warn('Merge failed', e);
-                          }
-                        }}
-                      >
-                        {thumbs[p.id] ? (
-                          <Image source={{ uri: thumbs[p.id] }} style={styles.nameSuggestAvatar} resizeMode="cover" fadeDuration={0} />
-                        ) : (
-                          <View style={[styles.nameSuggestAvatar, styles.avatarPlaceholder]}>
-                            <Text style={styles.nameSuggestInitial}>
-                              {(p.name || '?').charAt(0).toUpperCase()}
-                            </Text>
-                          </View>
-                        )}
-                        <View style={styles.nameSuggestTextCol}>
-                          <Text style={styles.nameSuggestName} numberOfLines={1}>
-                            {p.name || 'Unnamed'}
-                          </Text>
-                          <Text style={styles.nameSuggestCount}>
-                            {p.photos.length === 1 ? '1 item' : `${p.photos.length} items`}
-                          </Text>
-                        </View>
-                      </TouchableOpacity>
-                    ))}
-                </ScrollView>
-                <TouchableOpacity
-                  style={styles.mergeModalCancel}
-                  onPress={() => setMergePickerOpen(false)}
-                >
-                  <Text style={styles.nameScreenDiscardText}>Cancel</Text>
-                </TouchableOpacity>
+            <View style={[styles.nameScreenRoot, { paddingBottom: bottomInset }]}>
+              <View style={[styles.nameScreenTopBar, { paddingTop: topInset + 8 }]}>
+                <View style={styles.nameScreenTopLeft}>
+                  <TouchableOpacity
+                    style={styles.nameScreenBackButton}
+                    onPress={() => setMergePickerOpen(false)}
+                    accessibilityLabel="Close merge picker"
+                  >
+                    <IconClose size={22} color={colors.textPrimary} />
+                  </TouchableOpacity>
+                  <Text style={styles.nameScreenHeaderTitle}>Merge face group</Text>
+                </View>
               </View>
+
+              <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.md }}>
+                <View style={[styles.nameScreenField, { marginBottom: 0 }]}>
+                  <TextInput
+                    style={styles.nameScreenInput}
+                    value={mergeSearchDraft}
+                    onChangeText={setMergeSearchDraft}
+                    placeholder="Search people by name..."
+                    placeholderTextColor={colors.textMuted}
+                    autoCorrect={false}
+                    returnKeyType="search"
+                  />
+                  {mergeSearchDraft.length > 0 && (
+                    <TouchableOpacity
+                      style={styles.nameScreenClearButton}
+                      onPress={() => setMergeSearchDraft('')}
+                    >
+                      <IconClose size={13} color={colors.onLight} />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
+
+              <FlatList
+                data={allPeople.filter(p => {
+                  if (p.id === selectedPerson.id) return false;
+                  const q = mergeSearchDraft.trim().toLowerCase();
+                  if (!q) return true;
+                  return (p.name || 'unnamed').toLowerCase().includes(q);
+                })}
+                keyExtractor={p => p.id}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.xxxl }}
+                initialNumToRender={20}
+                maxToRenderPerBatch={20}
+                windowSize={7}
+                ListEmptyComponent={
+                  <View style={styles.emptyContainer}>
+                    <Text style={styles.emptyTitle}>No matching people</Text>
+                    <Text style={styles.emptySubtitle}>Try a different name or clear the search.</Text>
+                  </View>
+                }
+                renderItem={({ item: p }) => (
+                  <TouchableOpacity
+                    style={styles.nameSuggestRow}
+                    activeOpacity={0.7}
+                    onPress={() => {
+                      const src = selectedPerson;
+                      setMergePickerOpen(false);
+                      setConfirmDialog({
+                        title: `Merge into ${p.name || 'Unnamed'}?`,
+                        message: `Combine "${src.name || 'Unnamed'}" (${src.photos.length} items) into "${p.name || 'Unnamed'}" (${p.photos.length} items)? You can unmerge later.`,
+                        confirmLabel: 'Merge',
+                        onConfirm: async () => {
+                          if (Platform.OS === 'android') {
+                            await GalleryNative.resolvePersonMatchDb(p.id, src.id, 'same');
+                            const ppl = await GalleryNative.getPeopleFromDb();
+                            setDbPeople(ppl);
+                            const updated = ppl.find(x => x.id === p.id) || null;
+                            setSelectedPerson(updated);
+                          } else if (state) {
+                            const next = await resolvePersonMatch(state, p, src, 'same');
+                            setState(next);
+                            closePersonWithMorph();
+                          }
+                        },
+                      });
+                    }}
+                  >
+                    {thumbs[p.id] ? (
+                      <Image source={{ uri: thumbs[p.id] }} style={styles.nameSuggestAvatar} resizeMode="cover" fadeDuration={0} />
+                    ) : (
+                      <View style={[styles.nameSuggestAvatar, styles.avatarPlaceholder]}>
+                        <Text style={styles.nameSuggestInitial}>
+                          {(p.name || '?').charAt(0).toUpperCase()}
+                        </Text>
+                      </View>
+                    )}
+                    <View style={styles.nameSuggestTextCol}>
+                      <Text style={styles.nameSuggestName} numberOfLines={1}>
+                        {p.name || 'Unnamed'}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                )}
+              />
             </View>
           </Modal>
 
-          {personSelectMode && (
-            <View style={[styles.personSelectBar, { bottom: Math.max(bottomInset, 12) + 12 }, webGlass]}>
-              <Text style={styles.personSelectHint}>Tap items to remove</Text>
-              <TouchableOpacity
-                onPress={() => {
-                  if (selectedPerson) {
-                    setRemovedPersonPhotos(prev => {
-                      const next = { ...prev };
-                      delete next[selectedPerson.id];
-                      return next;
-                    });
-                  }
-                  setPersonSelectMode(false);
-                }}
-              >
-                <Text style={styles.nameScreenSaveText}>Done</Text>
-              </TouchableOpacity>
+          {/* Unmerge groups picker modal */}
+          <Modal
+            visible={unmergePickerOpen}
+            transparent={false}
+            animationType="slide"
+            onRequestClose={() => setUnmergePickerOpen(false)}
+          >
+            <View style={[styles.nameScreenRoot, { paddingBottom: bottomInset }]}>
+              <View style={[styles.nameScreenTopBar, { paddingTop: topInset + 8 }]}>
+                <View style={styles.nameScreenTopLeft}>
+                  <TouchableOpacity
+                    style={styles.nameScreenBackButton}
+                    onPress={() => setUnmergePickerOpen(false)}
+                  >
+                    <IconClose size={22} color={colors.textPrimary} />
+                  </TouchableOpacity>
+                  <Text style={styles.nameScreenHeaderTitle}>Merged groups</Text>
+                </View>
+              </View>
+              <FlatList
+                data={personMergeHistory}
+                keyExtractor={h => String(h.id)}
+                contentContainerStyle={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.xxxl }}
+                renderItem={({ item: h }) => (
+                  <TouchableOpacity
+                    style={styles.nameSuggestRow}
+                    activeOpacity={0.7}
+                    onPress={() => {
+                      const targetUid = selectedPerson.id;
+                      setUnmergePickerOpen(false);
+                      setConfirmDialog({
+                        title: `Unmerge ${h.sourceName || 'Unnamed'}?`,
+                        message: `Separate ${h.faceCount} ${h.faceCount === 1 ? 'face' : 'faces'} back into "${h.sourceName || 'Unnamed'}"? They won't be auto-merged again.`,
+                        confirmLabel: 'Unmerge',
+                        onConfirm: async () => {
+                          await GalleryNative.unmergePersonDb(h.id);
+                          const freshPeople = await GalleryNative.getPeopleFromDb();
+                          setDbPeople(freshPeople);
+                          const updated = freshPeople.find(p => p.id === targetUid) || null;
+                          setSelectedPerson(updated);
+                        },
+                      });
+                    }}
+                  >
+                    <View style={[styles.nameSuggestAvatar, styles.avatarPlaceholder]}>
+                      <Text style={styles.nameSuggestInitial}>
+                        {(h.sourceName || '?').charAt(0).toUpperCase()}
+                      </Text>
+                    </View>
+                    <View style={styles.nameSuggestTextCol}>
+                      <Text style={styles.nameSuggestName} numberOfLines={1}>
+                        {h.sourceName || 'Unnamed'}
+                      </Text>
+                      <Text style={styles.nameSuggestCount}>
+                        {`${h.faceCount} ${h.faceCount === 1 ? 'face' : 'faces'} · Tap to unmerge`}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                )}
+              />
             </View>
-          )}
+          </Modal>
           {personSearchPills.length > 0 && (
             <View
               style={[
@@ -4849,6 +5214,42 @@ function GalleryMain() {
                   >
                     <Text style={styles.personOverflowItemText}>Copy to album</Text>
                   </TouchableOpacity>
+                  {!selectedPerson && selectedItems.length > 0 && Platform.OS === 'android' && (
+                    <TouchableOpacity
+                      style={styles.personOverflowItem}
+                      onPress={() => {
+                        const ids = selectedItems.map(x => x.id);
+                        exitMultiSelect();
+                        setHiddenIds(prev => {
+                          const next = new Set(prev);
+                          for (const id of ids) next.add(id);
+                          return next;
+                        });
+                        GalleryNative.setMediaHiddenDb(ids, true).catch(() => {});
+                      }}
+                    >
+                      <Text style={styles.personOverflowItemText}>Hide</Text>
+                    </TouchableOpacity>
+                  )}
+                  {selectedPerson && selectedMediaIds.size > 0 && Platform.OS === 'android' && (
+                    <TouchableOpacity
+                      style={styles.personOverflowItem}
+                      onPress={async () => {
+                        const targetUid = selectedPerson.id;
+                        const ids = Array.from(selectedMediaIds);
+                        exitMultiSelect();
+                        await GalleryNative.detachFacesFromPersonDb(targetUid, ids).catch(() => null);
+                        const freshPeople = await GalleryNative.getPeopleFromDb().catch(() => null);
+                        if (freshPeople) {
+                          setDbPeople(freshPeople);
+                          const updated = freshPeople.find(p => p.id === targetUid) || null;
+                          setSelectedPerson(updated);
+                        }
+                      }}
+                    >
+                      <Text style={styles.personOverflowItemText}>Not this person</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
               </>
             )}
@@ -4898,19 +5299,50 @@ function GalleryMain() {
                   <Text style={styles.multiSelectBarLabel}>Delete</Text>
                 </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={[styles.multiSelectBarBtn, !canCopy && styles.multiSelectBarBtnDisabled]}
-                  disabled={!canCopy}
-                  onPress={() => {
-                    if (canCopy) {
-                      GalleryNative.copyToClipboard(selectedItems[0].uri).catch(() => {});
-                      exitMultiSelect();
-                    }
-                  }}
-                >
-                  <IconCopy size={20} color={colors.textPrimary} />
-                  <Text style={styles.multiSelectBarLabel}>Copy</Text>
-                </TouchableOpacity>
+                {selectedPerson && Platform.OS === 'android' ? (
+                  <TouchableOpacity
+                    style={[styles.multiSelectBarBtn, selectedItems.length === 0 && styles.multiSelectBarBtnDisabled]}
+                    disabled={selectedItems.length === 0}
+                    onPress={() => {
+                      const targetUid = selectedPerson.id;
+                      const targetName = selectedPerson.name || 'this person';
+                      const ids = Array.from(selectedMediaIds);
+                      setConfirmDialog({
+                        title: `Remove ${ids.length} ${ids.length === 1 ? 'photo' : 'photos'}?`,
+                        message: `Remove selected ${ids.length === 1 ? 'face' : 'faces'} from ${targetName}? They will be moved to a separate group and won't be re-merged automatically.`,
+                        confirmLabel: 'Remove',
+                        destructive: true,
+                        onConfirm: async () => {
+                          exitMultiSelect();
+                          await GalleryNative.detachFacesFromPersonDb(targetUid, ids).catch(() => null);
+                          const freshPeople = await GalleryNative.getPeopleFromDb().catch(() => null);
+                          if (freshPeople) {
+                            setDbPeople(freshPeople);
+                            const updated = freshPeople.find(p => p.id === targetUid) || null;
+                            setSelectedPerson(updated);
+                          }
+                        },
+                      });
+                    }}
+                  >
+                    <IconClose size={20} color={colors.textPrimary} />
+                    <Text style={styles.multiSelectBarLabel}>Remove</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity
+                    style={[styles.multiSelectBarBtn, !canCopy && styles.multiSelectBarBtnDisabled]}
+                    disabled={!canCopy}
+                    onPress={() => {
+                      if (canCopy) {
+                        GalleryNative.copyToClipboard(selectedItems[0].uri).catch(() => {});
+                        exitMultiSelect();
+                      }
+                    }}
+                  >
+                    <IconCopy size={20} color={colors.textPrimary} />
+                    <Text style={styles.multiSelectBarLabel}>Copy</Text>
+                  </TouchableOpacity>
+                )}
 
                 <TouchableOpacity
                   style={styles.multiSelectBarBtn}
@@ -5188,6 +5620,59 @@ function GalleryMain() {
           void handleSkipUpdateVersion();
         }}
       />
+
+      <Modal
+        visible={Boolean(confirmDialog)}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setConfirmDialog(null)}
+      >
+        {confirmDialog && (
+          <View style={styles.mergeModalBackdrop}>
+            <View style={[styles.mergeModalCard, webGlass, { borderWidth: 1, borderColor: colors.borderStrong }]}>
+              <Text style={[styles.mergeModalTitle, { marginBottom: spacing.sm }]}>
+                {confirmDialog.title}
+              </Text>
+              <Text style={{ color: colors.textMuted, fontSize: typography.fontSize.md, lineHeight: typography.lineHeight.md, marginBottom: spacing.xl }}>
+                {confirmDialog.message}
+              </Text>
+              <View style={styles.confirmActionsRow}>
+                <TouchableOpacity
+                  style={styles.confirmBtn}
+                  activeOpacity={0.8}
+                  onPress={() => setConfirmDialog(null)}
+                >
+                  <Text style={styles.confirmBtnText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.confirmBtn,
+                    confirmDialog.destructive
+                      ? { backgroundColor: colors.danger, borderColor: colors.danger }
+                      : styles.confirmBtnPrimary,
+                  ]}
+                  activeOpacity={0.8}
+                  onPress={async () => {
+                    const action = confirmDialog.onConfirm;
+                    setConfirmDialog(null);
+                    await action();
+                  }}
+                >
+                  <Text
+                    style={
+                      confirmDialog.destructive
+                        ? [styles.confirmBtnPrimaryText, { color: colors.textPrimary }]
+                        : styles.confirmBtnPrimaryText
+                    }
+                  >
+                    {confirmDialog.confirmLabel}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        )}
+      </Modal>
     </View>
   );
 }
@@ -5628,6 +6113,8 @@ const styles = StyleSheet.create({
   confirmBanner: {
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
     padding: spacing.md,
     marginHorizontal: spacing.xs,
     marginBottom: spacing.md,
@@ -5648,7 +6135,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.pill,
     overflow: 'hidden',
     borderWidth: 2,
-    borderColor: colors.surface,
+    borderColor: colors.borderStrong,
     backgroundColor: colors.surfaceInset,
   },
   confirmAvatarSecond: {
@@ -5675,15 +6162,22 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 34,
     borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
     backgroundColor: colors.surfaceInset,
     alignItems: 'center',
     justifyContent: 'center',
   },
   confirmBtnPrimary: {
     backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  confirmBtnMuted: {
+    backgroundColor: colors.transparent,
+    borderColor: colors.border,
   },
   confirmBtnPrimaryText: {
-    color: colors.bg,
+    color: colors.onAccent,
     fontSize: typography.fontSize.sm,
     fontWeight: typography.fontWeight.semibold,
   },

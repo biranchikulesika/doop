@@ -246,6 +246,16 @@ export const GalleryNative = {
 
   resolvePersonMatchDb: (uidA: string, uidB: string, verdict: string): Promise<boolean> =>
     required(Gallery, 'Gallery').resolvePersonMatchDb(uidA, uidB, verdict),
+  getAmbiguousPairDb: (): Promise<{ aUid: string; bUid: string; distance: number } | null> =>
+    required(Gallery, 'Gallery').getAmbiguousPairDb(),
+  detachFacesFromPersonDb: (personUid: string, mediastoreIds: number[]): Promise<string | null> =>
+    required(Gallery, 'Gallery').detachFacesFromPersonDb(personUid, mediastoreIds),
+  getPersonMergeHistoryDb: (
+    personUid: string,
+  ): Promise<Array<{ id: number; sourceUid: string; sourceName?: string; faceCount: number; mergedAtMs: number }>> =>
+    required(Gallery, 'Gallery').getPersonMergeHistoryDb(personUid),
+  unmergePersonDb: (mergeId: number): Promise<boolean> =>
+    required(Gallery, 'Gallery').unmergePersonDb(mergeId),
 
   getDeviceHealth: (): Promise<{
     thermalStatus: number;
@@ -301,8 +311,34 @@ export const GalleryNative = {
     required(Gallery, 'Gallery').computeDHashDb(id),
 
   /** Returns groups of `mediastore_id`s sharing an identical `dHash`. */
-  getDuplicateGroupsDb: (): Promise<Array<{ dhash: string; mediaIds: number[] }>> =>
+  getDuplicateGroupsDb: (): Promise<Array<{ dhash: string; mediaIds: number[]; suggestedKeepMediaId?: number }>> =>
     required(Gallery, 'Gallery').getDuplicateGroupsDb(),
+  readModelText: (fileName: string): Promise<string> =>
+    required(Gallery, 'Gallery').readModelText(fileName),
+  saveMediaEmbeddingDb: (mediastoreId: number, modelId: string, vector: Float32Array): Promise<boolean> =>
+    required(Gallery, 'Gallery').saveMediaEmbeddingDb(
+      mediastoreId,
+      modelId,
+      toBase64(new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength)),
+    ),
+  searchMediaByEmbeddingDb: (
+    modelId: string,
+    vector: Float32Array,
+    limit = 100,
+    minSimilarity = 0.22,
+  ): Promise<Array<{ mediastoreId: number; score: number }>> =>
+    required(Gallery, 'Gallery').searchMediaByEmbeddingDb(
+      modelId,
+      toBase64(new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength)),
+      limit,
+      minSimilarity,
+    ),
+  getMediaWithoutEmbeddingDb: (modelId: string, limit = 100): Promise<number[]> =>
+    required(Gallery, 'Gallery').getMediaWithoutEmbeddingDb(modelId, limit),
+  setMediaHiddenDb: (mediastoreIds: number[], hidden: boolean): Promise<boolean> =>
+    required(Gallery, 'Gallery').setMediaHiddenDb(mediastoreIds, hidden),
+  getHiddenMediaIdsDb: (): Promise<number[]> =>
+    required(Gallery, 'Gallery').getHiddenMediaIdsDb(),
 
   /** Clusters media by 6-hour `date_taken_ms` gaps (`>= 4` items) into `collections`. */
   buildEventCollectionsDb: (): Promise<number> =>

@@ -19,7 +19,7 @@ export const primitives = {
   border: 'rgba(252, 252, 255, 0.12)', // Structural hairline border
   text: '#FCFCFF',       // sesl_text1_dark (basic_token_gray_01)
   textMuted: '#A3A3A7',  // sesl_secondary_text_color_dark (basic_token_gray_40)
-  accent: '#598FFF',     // sesl_primary_dark_color_dark (basic_token_primary_40)
+  accent: '#FAFAFA',     // High-contrast monochrome primary accent (DESIGN.md / colors.md)
   danger: '#FF453A',     // Destructive / error status
 } as const;
 
@@ -48,8 +48,8 @@ export const colors = {
 
   // Brand / Interactive / Status
   accent: primitives.accent,
-  accentSubtle: 'rgba(89, 143, 255, 0.14)',
-  accentBorder: 'rgba(89, 143, 255, 0.34)',
+  accentSubtle: 'rgba(250, 250, 250, 0.12)',
+  accentBorder: 'rgba(250, 250, 250, 0.32)',
   danger: primitives.danger,
   dangerSubtle: 'rgba(255, 69, 58, 0.14)',
 

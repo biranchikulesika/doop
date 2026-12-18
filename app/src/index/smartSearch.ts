@@ -169,12 +169,28 @@ export function extractDateRange(
 export function parseSearchQuery(
   query: string,
   nowMs: number = Date.now(),
-): { dateRange: DateRange | null; tokenGroups: string[][] } {
-  const { dateRange, remainingQuery } = extractDateRange(query, nowMs);
+): {
+  dateRange: DateRange | null;
+  tokenGroups: string[][];
+  mediaTypeFilter: 'image' | 'video' | null;
+} {
+  let working = query;
+  let mediaTypeFilter: 'image' | 'video' | null = null;
+  if (/\b(?:type:video|videos?)\b/i.test(working)) {
+    mediaTypeFilter = 'video';
+    working = working.replace(/\b(?:type:video|videos?)\b/gi, ' ');
+  } else if (/\b(?:type:photo|type:image)\b/i.test(working)) {
+    mediaTypeFilter = 'image';
+    working = working.replace(/\b(?:type:photo|type:image)\b/gi, ' ');
+  }
+  // Support `city:mumbai`, `in:goa`, `camera:pixel` by turning them into normal search tokens.
+  working = working.replace(/\b(?:city|in|camera|lens):([^\s]+)/gi, '$1');
+
+  const { dateRange, remainingQuery } = extractDateRange(working, nowMs);
   const rawTokens = remainingQuery
     .split(/\s+/)
     .map(t => t.replace(/[^\w]/g, '').trim())
     .filter(t => t.length > 0 && !STOP_WORDS.has(t));
   const tokenGroups = rawTokens.map(expandTokenSynonyms);
-  return { dateRange, tokenGroups };
+  return { dateRange, tokenGroups, mediaTypeFilter };
 }

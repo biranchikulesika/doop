@@ -949,8 +949,9 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     return if (r?.startsWith("S") == true || r?.startsWith("W") == true) -dec else dec
   }
 
-  /** Best-effort place name; null when offline / no geocoder backend. */
+  /** Best-effort place name; uses 100% offline GeoNames lookup first, with system Geocoder fallback. */
   private fun reverseGeocode(lat: Double, lon: Double): String? {
+    OfflineGeocoder.lookup(ctx, lat, lon)?.let { return it }
     return try {
       if (!Geocoder.isPresent()) return null
       val geocoder = Geocoder(ctx, Locale.getDefault())
@@ -1651,12 +1652,44 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
               if (c.moveToFirst()) idB = c.getLong(0)
             }
             if (idA > 0L && idB > 0L && idA != idB) {
+              var sourceName: String? = null
+              db.rawQuery("SELECT name FROM persons WHERE id = ? LIMIT 1", arrayOf(idB.toString())).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) sourceName = c.getString(0)
+              }
+              val faceIdsArr = JSONArray()
+              db.rawQuery("SELECT face_id FROM person_faces WHERE person_id = ?", arrayOf(idB.toString())).use { c ->
+                while (c.moveToNext()) faceIdsArr.put(c.getLong(0))
+              }
+              if (faceIdsArr.length() > 0) {
+                val histStmt = db.compileStatement(
+                    "INSERT INTO person_merge_history(target_uid, source_uid, source_name, face_ids_json, merged_at_ms) VALUES (?, ?, ?, ?, ?)"
+                )
+                histStmt.bindString(1, uidA)
+                histStmt.bindString(2, uidB)
+                if (sourceName != null) histStmt.bindString(3, sourceName) else histStmt.bindNull(3)
+                histStmt.bindString(4, faceIdsArr.toString())
+                histStmt.bindLong(5, now)
+                histStmt.executeInsert()
+                // Also re-point any nested merge history that targeted uidB to uidA.
+                db.execSQL("UPDATE person_merge_history SET target_uid = ? WHERE target_uid = ?", arrayOf(uidA, uidB))
+              }
               db.execSQL(
                   "UPDATE person_faces SET person_id = ?, assignment_src = 'manual_merge', is_locked = 1, updated_at_ms = ? WHERE person_id = ?",
                   arrayOf(idA, now, idB))
               db.execSQL(
                   "UPDATE person_faces SET is_locked = 1, updated_at_ms = ? WHERE person_id = ?",
                   arrayOf(now, idA))
+              // Transfer prototypes from merged person B into A so incremental clustering learns from both.
+              db.execSQL(
+                  """
+                  INSERT OR IGNORE INTO person_prototypes(person_id, face_id, model_id, model_version, vector_blob, weight)
+                  SELECT ?, face_id, model_id, model_version, vector_blob, weight
+                  FROM person_prototypes
+                  WHERE person_id = ?
+                  LIMIT 5
+                  """.trimIndent(),
+                  arrayOf(idA, idB))
+              db.execSQL("DELETE FROM person_prototypes WHERE person_id = ?", arrayOf(idB))
               db.execSQL("DELETE FROM persons WHERE id = ?", arrayOf(idB))
             }
           }
@@ -1667,6 +1700,364 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         promise.resolve(true)
       } catch (e: Exception) {
         promise.reject("db_verdict_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getPersonMergeHistoryDb(personUid: String, promise: Promise) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).readableDatabase
+        val out = Arguments.createArray()
+        db.rawQuery(
+            """
+            SELECT id, source_uid, source_name, face_ids_json, merged_at_ms
+            FROM person_merge_history
+            WHERE target_uid = ?
+            ORDER BY merged_at_ms DESC
+            """.trimIndent(),
+            arrayOf(personUid)
+        ).use { c ->
+          while (c.moveToNext()) {
+            val m = Arguments.createMap()
+            m.putDouble("id", c.getLong(0).toDouble())
+            m.putString("sourceUid", c.getString(1))
+            if (!c.isNull(2)) m.putString("sourceName", c.getString(2))
+            val arr = try { JSONArray(c.getString(3)) } catch (_: Exception) { JSONArray() }
+            m.putInt("faceCount", arr.length())
+            m.putDouble("mergedAtMs", c.getLong(4).toDouble())
+            out.pushMap(m)
+          }
+        }
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("get_merge_history_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun unmergePersonDb(mergeId: Double, promise: Promise) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        var targetUid = ""
+        var sourceUid = ""
+        var sourceName: String? = null
+        var faceIdsJson = "[]"
+        db.rawQuery(
+            "SELECT target_uid, source_uid, source_name, face_ids_json FROM person_merge_history WHERE id = ? LIMIT 1",
+            arrayOf(mergeId.toLong().toString())
+        ).use { c ->
+          if (c.moveToFirst()) {
+            targetUid = c.getString(0)
+            sourceUid = c.getString(1)
+            if (!c.isNull(2)) sourceName = c.getString(2)
+            faceIdsJson = c.getString(3)
+          }
+        }
+        if (targetUid.isEmpty() || sourceUid.isEmpty()) {
+          promise.resolve(false)
+          return@execute
+        }
+        val arr = try { JSONArray(faceIdsJson) } catch (_: Exception) { JSONArray() }
+        val faceIds = ArrayList<Long>(arr.length())
+        for (i in 0 until arr.length()) faceIds.add(arr.getLong(i))
+        if (faceIds.isEmpty()) {
+          db.execSQL("DELETE FROM person_merge_history WHERE id = ?", arrayOf(mergeId.toLong()))
+          promise.resolve(false)
+          return@execute
+        }
+
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+          var targetPersonId = -1L
+          db.rawQuery("SELECT id FROM persons WHERE stable_uid = ? LIMIT 1", arrayOf(targetUid)).use { c ->
+            if (c.moveToFirst()) targetPersonId = c.getLong(0)
+          }
+          var sourcePersonId = -1L
+          db.rawQuery("SELECT id FROM persons WHERE stable_uid = ? LIMIT 1", arrayOf(sourceUid)).use { c ->
+            if (c.moveToFirst()) sourcePersonId = c.getLong(0)
+          }
+          if (sourcePersonId < 0L) {
+            val stmt = db.compileStatement(
+                "INSERT INTO persons(stable_uid, name, cover_face_id, is_favorite, is_hidden, created_at_ms, updated_at_ms) VALUES (?, ?, ?, 0, 0, ?, ?)"
+            )
+            stmt.bindString(1, sourceUid)
+            if (sourceName != null) stmt.bindString(2, sourceName) else stmt.bindNull(2)
+            stmt.bindLong(3, faceIds[0])
+            stmt.bindLong(4, now)
+            stmt.bindLong(5, now)
+            sourcePersonId = stmt.executeInsert()
+          }
+          for (fid in faceIds) {
+            db.execSQL(
+                "UPDATE person_faces SET person_id = ?, assignment_src = 'manual_assign', is_locked = 1, updated_at_ms = ? WHERE face_id = ?",
+                arrayOf(sourcePersonId, now, fid)
+            )
+            if (targetPersonId > 0L) {
+              db.execSQL("DELETE FROM person_prototypes WHERE person_id = ? AND face_id = ?", arrayOf(targetPersonId, fid))
+            }
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO person_prototypes(person_id, face_id, model_id, model_version, vector_blob, weight)
+                SELECT ?, e.face_id, e.model_id, e.model_version, e.vector_blob, 1.0
+                FROM face_embeddings e
+                WHERE e.face_id = ? AND e.model_id = ? AND e.model_version = ?
+                """.trimIndent(),
+                arrayOf(sourcePersonId, fid, GalleryDb.REC_MODEL_ID, GalleryDb.REC_MODEL_VER)
+            )
+          }
+          if (targetPersonId > 0L) {
+            var remCover = -1L
+            db.rawQuery("SELECT face_id FROM person_faces WHERE person_id = ? LIMIT 1", arrayOf(targetPersonId.toString())).use { c ->
+              if (c.moveToFirst()) remCover = c.getLong(0)
+            }
+            if (remCover < 0L) {
+              db.execSQL("DELETE FROM persons WHERE id = ?", arrayOf(targetPersonId))
+            } else {
+              db.execSQL("UPDATE persons SET cover_face_id = ?, updated_at_ms = ? WHERE id = ?", arrayOf(remCover, now, targetPersonId))
+            }
+          }
+          // Record 'different' verdict so re-clustering won't merge them back automatically.
+          val a = if (targetUid < sourceUid) targetUid else sourceUid
+          val b = if (targetUid < sourceUid) sourceUid else targetUid
+          db.execSQL(
+              "INSERT OR REPLACE INTO person_verdicts(person_a_uid, person_b_uid, verdict, updated_at_ms) VALUES (?, ?, 'different', ?)",
+              arrayOf(a, b, now)
+          )
+          db.execSQL("DELETE FROM person_merge_history WHERE id = ?", arrayOf(mergeId.toLong()))
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("unmerge_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getAmbiguousPairDb(promise: Promise) {
+    ioPool.execute {
+      try {
+        val gdb = GalleryDb.get(reactApplicationContext)
+        val db = gdb.readableDatabase
+        data class PersonProto(
+            val uid: String,
+            val name: String?,
+            val faceCount: Int,
+            val emb: FloatArray,
+        )
+        val people = ArrayList<PersonProto>(40)
+        db.rawQuery(
+            """
+            SELECT p.stable_uid, p.name, COUNT(DISTINCT pf.face_id) AS fc,
+                   (SELECT pp.vector_blob FROM person_prototypes pp
+                    WHERE pp.person_id = p.id AND pp.model_id = ? AND pp.model_version = ?
+                    ORDER BY pp.weight DESC, pp.id ASC LIMIT 1) AS proto_blob
+            FROM persons p
+            JOIN person_faces pf ON pf.person_id = p.id
+            JOIN faces f ON f.id = pf.face_id
+            JOIN media m ON m.id = f.media_id
+            WHERE m.is_deleted = 0 AND p.is_hidden = 0
+            GROUP BY p.id
+            HAVING proto_blob IS NOT NULL
+            ORDER BY fc DESC
+            LIMIT 40
+            """.trimIndent(),
+            arrayOf(GalleryDb.REC_MODEL_ID, GalleryDb.REC_MODEL_VER)
+        ).use { c ->
+          while (c.moveToNext()) {
+            val uid = c.getString(0)
+            val name = if (!c.isNull(1)) c.getString(1) else null
+            val fc = c.getInt(2)
+            val blob = c.getBlob(3)
+            if (blob != null && blob.isNotEmpty()) {
+              people.add(PersonProto(uid, name, fc, gdb.blobToFloatArray(blob)))
+            }
+          }
+        }
+        if (people.size < 2) {
+          promise.resolve(null)
+          return@execute
+        }
+        val decided = HashSet<String>()
+        db.rawQuery("SELECT person_a_uid, person_b_uid FROM person_verdicts", null).use { c ->
+          while (c.moveToNext()) {
+            val a = c.getString(0)
+            val b = c.getString(1)
+            decided.add(if (a < b) "$a|$b" else "$b|$a")
+          }
+        }
+
+        var bestA: PersonProto? = null
+        var bestB: PersonProto? = null
+        var bestDist = 0.0
+        var bestScore = Double.POSITIVE_INFINITY
+        val threshold = 0.65
+
+        for (i in people.indices) {
+          val pi = people[i]
+          for (j in i + 1 until people.size) {
+            val pj = people[j]
+            val pk = if (pi.uid < pj.uid) "${pi.uid}|${pj.uid}" else "${pj.uid}|${pi.uid}"
+            if (decided.contains(pk)) continue
+            var dot = 0.0
+            val len = minOf(pi.emb.size, pj.emb.size)
+            for (k in 0 until len) dot += pi.emb[k].toDouble() * pj.emb[k].toDouble()
+            val d = 1.0 - dot
+            if (d < 0.45 || d > 0.85) continue
+            val hasNamed = !pi.name.isNullOrBlank() || !pj.name.isNullOrBlank()
+            val score = kotlin.math.abs(d - threshold) + (if (hasNamed) 0.0 else 0.15)
+            if (score < bestScore) {
+              bestScore = score
+              val swap = pi.name.isNullOrBlank() && !pj.name.isNullOrBlank()
+              bestA = if (swap) pj else pi
+              bestB = if (swap) pi else pj
+              bestDist = d
+            }
+          }
+        }
+
+        if (bestA == null || bestB == null) {
+          promise.resolve(null)
+          return@execute
+        }
+        val res = Arguments.createMap()
+        res.putString("aUid", bestA.uid)
+        res.putString("bUid", bestB.uid)
+        res.putDouble("distance", bestDist)
+        promise.resolve(res)
+      } catch (e: Exception) {
+        promise.reject("ambiguous_pair_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun detachFacesFromPersonDb(personUid: String, mediastoreIds: ReadableArray, promise: Promise) {
+    ioPool.execute {
+      try {
+        val msIds = ArrayList<Long>(mediastoreIds.size())
+        for (i in 0 until mediastoreIds.size()) {
+          msIds.add(mediastoreIds.getDouble(i).toLong())
+        }
+        if (msIds.isEmpty()) {
+          promise.resolve(null)
+          return@execute
+        }
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        var oldPersonId = -1L
+        var oldCoverFaceId = -1L
+        db.rawQuery(
+            "SELECT id, COALESCE(cover_face_id, -1) FROM persons WHERE stable_uid = ? LIMIT 1",
+            arrayOf(personUid)
+        ).use { c ->
+          if (c.moveToFirst()) {
+            oldPersonId = c.getLong(0)
+            oldCoverFaceId = c.getLong(1)
+          }
+        }
+        if (oldPersonId < 0L) {
+          promise.resolve(null)
+          return@execute
+        }
+
+        val placeholders = msIds.joinToString(",") { "?" }
+        val args = arrayOf(oldPersonId.toString()) + msIds.map { it.toString() }.toTypedArray()
+        data class DetachFace(val faceId: Long, val msId: Long, val faceIndex: Int)
+        val toDetach = ArrayList<DetachFace>()
+        db.rawQuery(
+            """
+            SELECT f.id, m.mediastore_id, f.face_index
+            FROM person_faces pf
+            JOIN faces f ON f.id = pf.face_id
+            JOIN media m ON m.id = f.media_id
+            WHERE pf.person_id = ? AND m.mediastore_id IN ($placeholders)
+            ORDER BY m.date_taken_ms DESC, f.face_index ASC
+            """.trimIndent(),
+            args
+        ).use { c ->
+          while (c.moveToNext()) {
+            toDetach.add(DetachFace(c.getLong(0), c.getLong(1), c.getInt(2)))
+          }
+        }
+        if (toDetach.isEmpty()) {
+          promise.resolve(null)
+          return@execute
+        }
+
+        val now = System.currentTimeMillis()
+        val anchor = toDetach[0]
+        val newUid = "${anchor.msId}:${anchor.faceIndex}"
+
+        db.beginTransaction()
+        try {
+          var newPersonId = -1L
+          db.rawQuery("SELECT id FROM persons WHERE stable_uid = ? LIMIT 1", arrayOf(newUid)).use { c ->
+            if (c.moveToFirst()) newPersonId = c.getLong(0)
+          }
+          if (newPersonId < 0L) {
+            val stmt = db.compileStatement(
+                "INSERT INTO persons(stable_uid, name, cover_face_id, is_favorite, is_hidden, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, 0, 0, ?, ?)"
+            )
+            stmt.bindString(1, newUid)
+            stmt.bindLong(2, anchor.faceId)
+            stmt.bindLong(3, now)
+            stmt.bindLong(4, now)
+            newPersonId = stmt.executeInsert()
+          }
+
+          for (df in toDetach) {
+            db.execSQL(
+                "UPDATE person_faces SET person_id = ?, assignment_src = 'manual_assign', is_locked = 1, updated_at_ms = ? WHERE face_id = ?",
+                arrayOf(newPersonId, now, df.faceId)
+            )
+            db.execSQL("DELETE FROM person_prototypes WHERE person_id = ? AND face_id = ?", arrayOf(oldPersonId, df.faceId))
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO person_prototypes(person_id, face_id, model_id, model_version, vector_blob, weight)
+                SELECT ?, e.face_id, e.model_id, e.model_version, e.vector_blob, 1.0
+                FROM face_embeddings e
+                WHERE e.face_id = ? AND e.model_id = ? AND e.model_version = ?
+                """.trimIndent(),
+                arrayOf(newPersonId, df.faceId, GalleryDb.REC_MODEL_ID, GalleryDb.REC_MODEL_VER)
+            )
+          }
+
+          // Record a 'different' verdict so clustering never merges the detached faces back.
+          val a = if (personUid < newUid) personUid else newUid
+          val b = if (personUid < newUid) newUid else personUid
+          db.execSQL(
+              "INSERT OR REPLACE INTO person_verdicts(person_a_uid, person_b_uid, verdict, updated_at_ms) VALUES (?, ?, 'different', ?)",
+              arrayOf(a, b, now)
+          )
+
+          var remainingCount = 0
+          var fallbackCoverId = -1L
+          db.rawQuery("SELECT face_id FROM person_faces WHERE person_id = ? LIMIT 1", arrayOf(oldPersonId.toString())).use { c ->
+            if (c.moveToFirst()) {
+              remainingCount = 1
+              fallbackCoverId = c.getLong(0)
+            }
+          }
+          if (remainingCount == 0) {
+            db.execSQL("DELETE FROM persons WHERE id = ?", arrayOf(oldPersonId))
+          } else if (toDetach.any { it.faceId == oldCoverFaceId } && fallbackCoverId > 0L) {
+            db.execSQL("UPDATE persons SET cover_face_id = ?, updated_at_ms = ? WHERE id = ?", arrayOf(fallbackCoverId, now, oldPersonId))
+          }
+
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+        promise.resolve(newUid)
+      } catch (e: Exception) {
+        promise.reject("detach_faces_failed", e.message, e)
       }
     }
   }
@@ -1762,6 +2153,15 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     }
   }
 
+  private fun buildFtsPrefixQuery(raw: String): String? {
+    val tokens = raw.trim().lowercase(Locale.ROOT)
+        .split(Regex("\\s+"))
+        .map { it.replace(Regex("[^\\p{L}\\p{N}_]"), "") }
+        .filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return null
+    return tokens.joinToString(" ") { "$it*" }
+  }
+
   @ReactMethod
   fun searchObservationsDb(query: String, promise: Promise) {
     try {
@@ -1772,30 +2172,47 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       }
       val escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
       val like = "%$escaped%"
+      val ftsExpr = buildFtsPrefixQuery(q)
       val db = GalleryDb.get(reactApplicationContext).readableDatabase
       val arr = Arguments.createArray()
+      val obsClause = if (ftsExpr != null) {
+        """
+        SELECT DISTINCT m.mediastore_id
+        FROM observations_fts fts
+        JOIN observations o ON o.id = fts.docid
+        JOIN media m ON m.id = o.media_id
+        WHERE fts.label MATCH ?
+          AND o.obs_type IN ('ocr_block', 'scene', 'doc_type', 'expression', 'outfit', 'pet', 'object')
+          AND m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
+        """.trimIndent()
+      } else {
+        """
+        SELECT DISTINCT m.mediastore_id
+        FROM observations o
+        JOIN media m ON m.id = o.media_id
+        WHERE o.obs_type IN ('ocr_block', 'scene', 'doc_type', 'expression', 'outfit', 'pet', 'object')
+          AND m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
+          AND LOWER(o.label) LIKE ? ESCAPE '\'
+        """.trimIndent()
+      }
+      val obsArg = ftsExpr ?: like
       db.rawQuery(
           """
-          SELECT DISTINCT m.mediastore_id
-          FROM observations o
-          JOIN media m ON m.id = o.media_id
-          WHERE o.obs_type IN ('ocr_block', 'scene', 'doc_type', 'expression', 'outfit', 'pet', 'object')
-            AND m.is_deleted = 0
-            AND LOWER(o.label) LIKE ? ESCAPE '\'
+          $obsClause
           UNION
           SELECT DISTINCT m.mediastore_id
           FROM media_metadata mm
           JOIN media m ON m.id = mm.media_id
-          WHERE m.is_deleted = 0
+          WHERE m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
             AND LOWER(COALESCE(mm.location_label, '') || ' ' || COALESCE(mm.device_model, '') || ' ' || COALESCE(mm.lens_info, '') || ' ' || COALESCE(mm.relative_path, '')) LIKE ? ESCAPE '\'
           UNION
           SELECT DISTINCT m.mediastore_id
           FROM media m
-          WHERE m.is_deleted = 0
+          WHERE m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
             AND LOWER(COALESCE(m.bucket_name, '') || ' ' || COALESCE(m.content_uri, '')) LIKE ? ESCAPE '\'
           LIMIT 250
           """.trimIndent(),
-          arrayOf(like, like, like)
+          arrayOf(obsArg, like, like)
       ).use { c ->
         while (c.moveToNext()) {
           arr.pushDouble(c.getLong(0).toDouble())
@@ -1876,12 +2293,13 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     try {
       val db = GalleryDb.get(reactApplicationContext).readableDatabase
       val groups = Arguments.createArray()
+      val seenMediaInDhash = HashSet<Long>()
       db.rawQuery(
           """
           SELECT o.label, GROUP_CONCAT(m.mediastore_id)
           FROM observations o
           JOIN media m ON m.id = o.media_id
-          WHERE o.obs_type = 'dhash' AND m.is_deleted = 0
+          WHERE o.obs_type = 'dhash' AND m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
           GROUP BY o.label
           HAVING COUNT(DISTINCT m.id) >= 2
           ORDER BY COUNT(DISTINCT m.id) DESC
@@ -1892,12 +2310,119 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
         while (c.moveToNext()) {
           val g = Arguments.createMap()
           g.putString("dhash", c.getString(0))
-          val ids = Arguments.createArray()
-          (c.getString(1) ?: "").split(",").forEach { s ->
-            s.trim().toLongOrNull()?.let { ids.pushDouble(it.toDouble()) }
+          val rawIds = (c.getString(1) ?: "").split(",").mapNotNull { it.trim().toLongOrNull() }.distinct()
+          rawIds.forEach { seenMediaInDhash.add(it) }
+          // Rank duplicates using Immich-inspired heuristic: resolution -> file_size -> EXIF richness.
+          val ranked = ArrayList<Pair<Long, LongArray>>(rawIds.size)
+          if (rawIds.isNotEmpty()) {
+            val placeholders = rawIds.joinToString(",") { "?" }
+            val args = rawIds.map { it.toString() }.toTypedArray()
+            db.rawQuery(
+                """
+                SELECT m.mediastore_id,
+                       (CAST(m.width AS INTEGER) * CAST(m.height AS INTEGER)) AS pixels,
+                       m.file_size,
+                       ((mm.device_model IS NOT NULL) + (mm.lens_info IS NOT NULL) +
+                        (mm.iso IS NOT NULL) + (mm.exposure_time IS NOT NULL) +
+                        (mm.f_number IS NOT NULL) + (mm.focal_length IS NOT NULL) +
+                        (mm.latitude IS NOT NULL) + (mm.longitude IS NOT NULL) +
+                        (mm.location_label IS NOT NULL)) AS exif_count
+                FROM media m
+                LEFT JOIN media_metadata mm ON mm.media_id = m.id
+                WHERE m.is_deleted = 0 AND m.mediastore_id IN ($placeholders)
+                """.trimIndent(),
+                args
+            ).use { mc ->
+              while (mc.moveToNext()) {
+                ranked.add(mc.getLong(0) to longArrayOf(mc.getLong(1), mc.getLong(2), mc.getLong(3)))
+              }
+            }
           }
+          ranked.sortWith { a, b ->
+            val cmpPx = b.second[0].compareTo(a.second[0])
+            if (cmpPx != 0) cmpPx
+            else {
+              val cmpSize = b.second[1].compareTo(a.second[1])
+              if (cmpSize != 0) cmpSize else b.second[2].compareTo(a.second[2])
+            }
+          }
+          val orderedIds = if (ranked.isNotEmpty()) ranked.map { it.first } else rawIds
+          val ids = Arguments.createArray()
+          orderedIds.forEach { ids.pushDouble(it.toDouble()) }
           g.putArray("mediaIds", ids)
+          if (orderedIds.isNotEmpty()) {
+            g.putDouble("suggestedKeepMediaId", orderedIds[0].toDouble())
+          }
           groups.pushMap(g)
+        }
+      }
+
+      // Feature 1 (Immich-inspired): CLIP near-duplicate detection (cosine >= 0.96) for cropped/re-encoded images.
+      data class ClipItem(val msId: Long, val scoreKey: Long, val vec: FloatArray)
+      val clipItems = ArrayList<ClipItem>()
+      db.rawQuery(
+          """
+          SELECT m.mediastore_id,
+                 (CAST(m.width AS INTEGER) * CAST(m.height AS INTEGER)) AS pixels,
+                 me.vector_blob
+          FROM media_embeddings me
+          JOIN media m ON m.id = me.media_id
+          WHERE me.model_id = 'clip_vit_b32_v1' AND me.model_version = 'v1'
+            AND m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
+          ORDER BY m.date_taken_ms DESC
+          LIMIT 1500
+          """.trimIndent(),
+          emptyArray()
+      ).use { c ->
+        while (c.moveToNext()) {
+          val msId = c.getLong(0)
+          if (seenMediaInDhash.contains(msId)) continue
+          val blob = c.getBlob(2) ?: continue
+          if (blob.size % 4 != 0) continue
+          val vec = FloatArray(blob.size / 4)
+          ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(vec)
+          clipItems.add(ClipItem(msId, c.getLong(1), vec))
+        }
+      }
+      val cn = clipItems.size
+      if (cn >= 2) {
+        val parent = IntArray(cn) { it }
+        fun find(x: Int): Int {
+          var r = x
+          while (parent[r] != r) { parent[r] = parent[parent[r]]; r = parent[r] }
+          return r
+        }
+        val minSim = 0.96f
+        for (i in 0 until cn) {
+          val vi = clipItems[i].vec
+          for (j in i + 1 until cn) {
+            val vj = clipItems[j].vec
+            var dot = 0f
+            val len = minOf(vi.size, vj.size)
+            for (k in 0 until len) dot += vi[k] * vj[k]
+            if (dot >= minSim) {
+              val ra = find(i)
+              val rb = find(j)
+              if (ra != rb) parent[rb] = ra
+            }
+          }
+        }
+        val clipGroups = HashMap<Int, ArrayList<ClipItem>>()
+        for (i in 0 until cn) {
+          clipGroups.getOrPut(find(i)) { ArrayList() }.add(clipItems[i])
+        }
+        var added = 0
+        for ((_, list) in clipGroups) {
+          if (list.size < 2) continue
+          list.sortByDescending { it.scoreKey }
+          val g = Arguments.createMap()
+          g.putString("dhash", "clip_near_dup")
+          val ids = Arguments.createArray()
+          list.forEach { ids.pushDouble(it.msId.toDouble()) }
+          g.putArray("mediaIds", ids)
+          g.putDouble("suggestedKeepMediaId", list[0].msId.toDouble())
+          groups.pushMap(g)
+          if (++added >= 25) break
         }
       }
       promise.resolve(groups)
@@ -1962,6 +2487,52 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
               }
             }
           }
+          // Feature 2 (Immich-inspired): Generate "On This Day" memories (+/- 3 days across past years).
+          db.execSQL("DELETE FROM collection_items WHERE collection_id IN (SELECT id FROM collections WHERE collection_type = 'memory')")
+          db.execSQL("DELETE FROM collections WHERE collection_type = 'memory'")
+          val calNow = java.util.Calendar.getInstance()
+          val curYear = calNow.get(java.util.Calendar.YEAR)
+          val curDayOfYear = calNow.get(java.util.Calendar.DAY_OF_YEAR)
+          val byPastYear = HashMap<Int, ArrayList<Pair<Long, Long>>>()
+          val calItem = java.util.Calendar.getInstance()
+          for (r in rows) {
+            calItem.timeInMillis = r.second
+            val yr = calItem.get(java.util.Calendar.YEAR)
+            if (yr >= curYear) continue
+            val doy = calItem.get(java.util.Calendar.DAY_OF_YEAR)
+            if (kotlin.math.abs(doy - curDayOfYear) <= 3) {
+              byPastYear.getOrPut(yr) { ArrayList() }.add(r)
+            }
+          }
+          val dayFmt = SimpleDateFormat("MMM d", Locale.US)
+          val todayLabel = dayFmt.format(java.util.Date(now))
+          for ((yr, memRows) in byPastYear.entries.sortedByDescending { it.key }) {
+            if (memRows.isEmpty()) continue
+            val yearsAgo = curYear - yr
+            val memTitle = if (yearsAgo == 1) "1 year ago · $todayLabel" else "$yearsAgo years ago · $todayLabel"
+            val startMs = memRows.first().second
+            val endMs = memRows.last().second
+            db.execSQL(
+                """
+                INSERT INTO collections(collection_type, title, start_ms, end_ms, cover_media_id, created_at_ms, updated_at_ms)
+                VALUES('memory', ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(memTitle, startMs, endMs, memRows.first().first, now, now)
+            )
+            var memColId = -1L
+            db.rawQuery("SELECT last_insert_rowid()", emptyArray()).use { lc ->
+              if (lc.moveToFirst()) memColId = lc.getLong(0)
+            }
+            if (memColId > 0L) {
+              for ((idx, item) in memRows.take(25).withIndex()) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO collection_items(collection_id, media_id, sort_order) VALUES(?, ?, ?)",
+                    arrayOf<Any>(memColId, item.first, idx)
+                )
+              }
+            }
+          }
+
           db.setTransactionSuccessful()
         } finally {
           db.endTransaction()
@@ -1984,10 +2555,10 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
           FROM collections c
           JOIN collection_items ci ON ci.collection_id = c.id
           JOIN media m ON m.id = ci.media_id
-          WHERE c.collection_type = 'event' AND m.is_deleted = 0
+          WHERE c.collection_type IN ('memory', 'event') AND m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
           GROUP BY c.id
-          ORDER BY c.start_ms DESC
-          LIMIT 20
+          ORDER BY CASE WHEN c.collection_type = 'memory' THEN 0 ELSE 1 END, c.start_ms DESC
+          LIMIT 25
           """.trimIndent(),
           emptyArray()
       ).use { c ->
@@ -2086,16 +2657,26 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
       }
       val db = GalleryDb.get(reactApplicationContext).readableDatabase
       val arr = Arguments.createArray()
-      db.rawQuery(
-          """
-          SELECT DISTINCT m.mediastore_id
-          FROM observations o
-          JOIN media m ON m.id = o.media_id
-          WHERE o.obs_type = 'ocr_block' AND m.is_deleted = 0 AND LOWER(o.label) LIKE ?
-          LIMIT 200
-          """.trimIndent(),
-          arrayOf("%$q%")
-      ).use { c ->
+      val ftsExpr = buildFtsPrefixQuery(q)
+      val (sql, arg) = if (ftsExpr != null) {
+        """
+        SELECT DISTINCT m.mediastore_id
+        FROM observations_fts fts
+        JOIN observations o ON o.id = fts.docid
+        JOIN media m ON m.id = o.media_id
+        WHERE fts.label MATCH ? AND o.obs_type = 'ocr_block' AND m.is_deleted = 0
+        LIMIT 200
+        """.trimIndent() to ftsExpr
+      } else {
+        """
+        SELECT DISTINCT m.mediastore_id
+        FROM observations o
+        JOIN media m ON m.id = o.media_id
+        WHERE o.obs_type = 'ocr_block' AND m.is_deleted = 0 AND LOWER(o.label) LIKE ?
+        LIMIT 200
+        """.trimIndent() to "%$q%"
+      }
+      db.rawQuery(sql, arrayOf(arg)).use { c ->
         while (c.moveToNext()) {
           arr.pushDouble(c.getLong(0).toDouble())
         }
@@ -2281,6 +2862,194 @@ class GalleryModule(private val ctx: ReactApplicationContext) :
     } catch (e: Exception) {
       pendingTrashPromise = null
       promise.reject("trash_failed", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun readModelText(fileName: String, promise: Promise) {
+    ioPool.execute {
+      try {
+        val safeName = fileName.substringAfterLast('/')
+        val text = reactApplicationContext.assets.open("models/$safeName").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        promise.resolve(text)
+      } catch (e: Exception) {
+        promise.reject("read_model_text_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun saveMediaEmbeddingDb(
+      mediastoreId: Double,
+      modelId: String,
+      vectorB64: String,
+      promise: Promise
+  ) {
+    ioPool.execute {
+      try {
+        val bytes = Base64.decode(vectorB64, Base64.DEFAULT)
+        if (bytes.isEmpty() || bytes.size % 4 != 0) {
+          promise.resolve(false)
+          return@execute
+        }
+        val dim = bytes.size / 4
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        var mediaId = -1L
+        db.rawQuery(
+            "SELECT id FROM media WHERE mediastore_id = ? AND is_deleted = 0 LIMIT 1",
+            arrayOf(mediastoreId.toLong().toString())
+        ).use { c ->
+          if (c.moveToFirst()) mediaId = c.getLong(0)
+        }
+        if (mediaId < 0L) {
+          promise.resolve(false)
+          return@execute
+        }
+        db.execSQL(
+            """
+            INSERT OR REPLACE INTO media_embeddings(media_id, model_id, model_version, dim, vector_blob, updated_at_ms)
+            VALUES(?, ?, 'v1', ?, ?, ?)
+            """.trimIndent(),
+            arrayOf<Any>(mediaId, modelId, dim, bytes, System.currentTimeMillis())
+        )
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("save_media_emb_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun searchMediaByEmbeddingDb(
+      modelId: String,
+      vectorB64: String,
+      limit: Double,
+      minSimilarity: Double,
+      promise: Promise
+  ) {
+    ioPool.execute {
+      try {
+        val qBytes = Base64.decode(vectorB64, Base64.DEFAULT)
+        if (qBytes.isEmpty() || qBytes.size % 4 != 0) {
+          promise.resolve(Arguments.createArray())
+          return@execute
+        }
+        val qDim = qBytes.size / 4
+        val qVec = FloatArray(qDim)
+        ByteBuffer.wrap(qBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(qVec)
+
+        val db = GalleryDb.get(reactApplicationContext).readableDatabase
+        val matches = ArrayList<Pair<Long, Float>>()
+        val minSimF = minSimilarity.toFloat()
+        db.rawQuery(
+            """
+            SELECT m.mediastore_id, me.vector_blob
+            FROM media_embeddings me
+            JOIN media m ON m.id = me.media_id
+            WHERE me.model_id = ? AND me.model_version = 'v1' AND me.dim = ? AND m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
+            """.trimIndent(),
+            arrayOf(modelId, qDim.toString())
+        ).use { c ->
+          val rowVec = FloatArray(qDim)
+          while (c.moveToNext()) {
+            val msId = c.getLong(0)
+            val blob = c.getBlob(1)
+            if (blob.size != qBytes.size) continue
+            ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(rowVec)
+            var dot = 0f
+            for (k in 0 until qDim) dot += qVec[k] * rowVec[k]
+            if (dot >= minSimF) {
+              matches.add(msId to dot)
+            }
+          }
+        }
+        matches.sortByDescending { it.second }
+        val maxResults = limit.toInt().coerceIn(1, 500)
+        val out = Arguments.createArray()
+        for (i in 0 until minOf(maxResults, matches.size)) {
+          val item = Arguments.createMap()
+          item.putDouble("mediastoreId", matches[i].first.toDouble())
+          item.putDouble("score", matches[i].second.toDouble())
+          out.pushMap(item)
+        }
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("search_media_emb_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getMediaWithoutEmbeddingDb(modelId: String, limit: Double, promise: Promise) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).readableDatabase
+        val lim = limit.toInt().coerceIn(1, 500)
+        val out = Arguments.createArray()
+        db.rawQuery(
+            """
+            SELECT m.mediastore_id
+            FROM media m
+            LEFT JOIN media_embeddings me ON me.media_id = m.id AND me.model_id = ? AND me.model_version = 'v1'
+            WHERE m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0 AND m.media_type = 'image' AND me.media_id IS NULL
+            ORDER BY m.date_taken_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(modelId, lim.toString())
+        ).use { c ->
+          while (c.moveToNext()) {
+            out.pushDouble(c.getLong(0).toDouble())
+          }
+        }
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("get_unembedded_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setMediaHiddenDb(mediastoreIds: ReadableArray, hidden: Boolean, promise: Promise) {
+    ioPool.execute {
+      try {
+        val ids = ArrayList<String>(mediastoreIds.size())
+        for (i in 0 until mediastoreIds.size()) {
+          ids.add(mediastoreIds.getDouble(i).toLong().toString())
+        }
+        if (ids.isEmpty()) {
+          promise.resolve(true)
+          return@execute
+        }
+        val db = GalleryDb.get(reactApplicationContext).writableDatabase
+        val placeholders = ids.joinToString(",") { "?" }
+        val hiddenVal = if (hidden) "1" else "0"
+        val args = arrayOf(hiddenVal) + ids.toTypedArray()
+        db.execSQL("UPDATE media SET is_hidden = ? WHERE mediastore_id IN ($placeholders)", args)
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("set_hidden_failed", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getHiddenMediaIdsDb(promise: Promise) {
+    ioPool.execute {
+      try {
+        val db = GalleryDb.get(reactApplicationContext).readableDatabase
+        val out = Arguments.createArray()
+        db.rawQuery(
+            "SELECT mediastore_id FROM media WHERE is_deleted = 0 AND COALESCE(is_hidden, 0) = 1 ORDER BY date_taken_ms DESC",
+            emptyArray()
+        ).use { c ->
+          while (c.moveToNext()) {
+            out.pushDouble(c.getLong(0).toDouble())
+          }
+        }
+        promise.resolve(out)
+      } catch (e: Exception) {
+        promise.reject("get_hidden_failed", e.message, e)
+      }
     }
   }
 }

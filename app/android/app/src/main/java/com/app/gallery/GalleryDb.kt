@@ -56,6 +56,97 @@ class GalleryDb(private val context: Context) :
     db.rawQuery("PRAGMA synchronous = NORMAL", null).use {}
     db.rawQuery("PRAGMA cache_size = -8000", null).use {}
     db.rawQuery("PRAGMA temp_store = MEMORY", null).use {}
+    ensureObservationsFts(db)
+    ensureMediaEmbeddingsTable(db)
+    ensureMergeHistoryTable(db)
+    ensureMediaHiddenColumn(db)
+  }
+
+  private fun ensureMediaHiddenColumn(db: SQLiteDatabase) {
+    var hasCol = false
+    db.rawQuery("PRAGMA table_info(media)", null).use { c ->
+      while (c.moveToNext()) {
+        if (c.getString(1) == "is_hidden") {
+          hasCol = true
+          break
+        }
+      }
+    }
+    if (!hasCol) {
+      db.execSQL("ALTER TABLE media ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0")
+    }
+  }
+
+  private fun ensureMergeHistoryTable(db: SQLiteDatabase) {
+    db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS person_merge_history (
+          id            INTEGER PRIMARY KEY AUTOINCREMENT,
+          target_uid    TEXT NOT NULL,
+          source_uid    TEXT NOT NULL,
+          source_name   TEXT,
+          face_ids_json TEXT NOT NULL,
+          merged_at_ms  INTEGER NOT NULL
+        )
+        """.trimIndent())
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_merge_history_target ON person_merge_history(target_uid, merged_at_ms DESC)")
+  }
+
+  private fun ensureMediaEmbeddingsTable(db: SQLiteDatabase) {
+    db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS media_embeddings (
+          media_id      INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+          model_id      TEXT NOT NULL,
+          model_version TEXT NOT NULL,
+          dim           INTEGER NOT NULL,
+          vector_blob   BLOB NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (media_id, model_id, model_version)
+        )
+        """.trimIndent())
+    db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_emb_model ON media_embeddings(model_id, model_version)")
+  }
+
+  private fun ensureObservationsFts(db: SQLiteDatabase) {
+    var existed = false
+    db.rawQuery(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations_fts' LIMIT 1",
+        null
+    ).use { c -> existed = c.moveToFirst() }
+
+    db.execSQL(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts4(
+          content="observations",
+          obs_type,
+          label,
+          tokenize=unicode61
+        )
+        """.trimIndent())
+    db.execSQL(
+        """
+        CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations BEGIN
+          INSERT INTO observations_fts(docid, obs_type, label) VALUES (new.id, new.obs_type, new.label);
+        END
+        """.trimIndent())
+    db.execSQL(
+        """
+        CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN
+          DELETE FROM observations_fts WHERE docid = old.id;
+        END
+        """.trimIndent())
+    db.execSQL(
+        """
+        CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN
+          DELETE FROM observations_fts WHERE docid = old.id;
+          INSERT INTO observations_fts(docid, obs_type, label) VALUES (new.id, new.obs_type, new.label);
+        END
+        """.trimIndent())
+
+    if (!existed) {
+      db.execSQL("INSERT INTO observations_fts(observations_fts) VALUES('rebuild')")
+    }
   }
 
   override fun onCreate(db: SQLiteDatabase) {
@@ -83,6 +174,7 @@ class GalleryDb(private val context: Context) :
           date_modified_s INTEGER NOT NULL DEFAULT 0,
           file_size       INTEGER NOT NULL DEFAULT 0,
           is_deleted      INTEGER NOT NULL DEFAULT 0,
+          is_hidden       INTEGER NOT NULL DEFAULT 0,
           last_seen_gen   INTEGER NOT NULL DEFAULT 0,
           UNIQUE(volume_name, media_type, mediastore_id)
         )
@@ -264,6 +356,7 @@ class GalleryDb(private val context: Context) :
         """.trimIndent())
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_obs_media_type ON observations(media_id, obs_type)")
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_obs_label ON observations(obs_type, label)")
+    ensureObservationsFts(db)
 
     db.execSQL(
         """
@@ -345,6 +438,8 @@ class GalleryDb(private val context: Context) :
         )
         """.trimIndent())
 
+    ensureMediaEmbeddingsTable(db)
+    ensureMergeHistoryTable(db)
     seedModels(db)
   }
 
@@ -619,7 +714,7 @@ class GalleryDb(private val context: Context) :
         JOIN face_embeddings e ON e.face_id = f.id AND e.model_id = ? AND e.model_version = ?
         LEFT JOIN person_faces pf ON pf.face_id = f.id
         LEFT JOIN persons p ON p.id = pf.person_id
-        WHERE m.is_deleted = 0
+        WHERE m.is_deleted = 0 AND COALESCE(m.is_hidden, 0) = 0
         ORDER BY m.id ASC, f.face_index ASC
         """.trimIndent(),
         arrayOf(REC_MODEL_ID, REC_MODEL_VER)).use { c ->
@@ -679,23 +774,128 @@ class GalleryDb(private val context: Context) :
 
     val hn = highIdx.size
     val clusters = ArrayList<ArrayList<Int>>()
-    if (hn == 1) {
-      clusters.add(arrayListOf(highIdx[0]))
-    } else if (hn > 1) {
-      val halfSizeLong = hn.toLong() * (hn - 1) / 2
+
+    // P0 (Immich-inspired): Incremental prototype matching + bounded leader clustering.
+    // 1. Load existing person prototypes so already-known people don't force an O(n^2) re-cluster.
+    data class ProtoEntry(val personUid: String, val emb: FloatArray)
+    val protosByPerson = HashMap<String, ArrayList<ProtoEntry>>()
+    db.rawQuery(
+        """
+        SELECT p.stable_uid, pp.vector_blob
+        FROM person_prototypes pp
+        JOIN persons p ON p.id = pp.person_id
+        WHERE pp.model_id = ? AND pp.model_version = ?
+        """.trimIndent(),
+        arrayOf(REC_MODEL_ID, REC_MODEL_VER)).use { c ->
+      while (c.moveToNext()) {
+        val uid = c.getString(0)
+        val vec = blobToFloatArray(c.getBlob(1))
+        protosByPerson.getOrPut(uid) { ArrayList(5) }.add(ProtoEntry(uid, vec))
+      }
+    }
+
+    val threshF = threshold.toFloat()
+    val assignedToPerson = HashMap<String, ArrayList<Int>>()
+    val unassignedHigh = ArrayList<Int>(hn)
+
+    if (protosByPerson.isNotEmpty() && hn > 256) {
+      // Incremental path: attach high-quality faces to existing person prototypes in O(N * P).
+      for (idx in highIdx) {
+        val r = rows[idx]
+        if (r.isLocked && r.existingPersonUid != null) {
+          assignedToPerson.getOrPut(r.existingPersonUid) { ArrayList() }.add(idx)
+          continue
+        }
+        var bestUid: String? = null
+        var bestDist = threshF
+        for ((uid, protos) in protosByPerson) {
+          if (r.existingPersonUid != null && r.existingPersonUid != uid) {
+            val pk = if (r.existingPersonUid < uid) "${r.existingPersonUid}|$uid" else "$uid|${r.existingPersonUid}"
+            if (diffPairs.contains(pk)) continue
+          }
+          var minProtoDist = Float.POSITIVE_INFINITY
+          for (p in protos) {
+            var dot = 0f
+            val len = min(r.emb.size, p.emb.size)
+            for (k in 0 until len) dot += r.emb[k] * p.emb[k]
+            val d = 1f - dot
+            if (d < minProtoDist) minProtoDist = d
+          }
+          if (minProtoDist <= bestDist) {
+            bestDist = minProtoDist
+            bestUid = uid
+          }
+        }
+        if (bestUid != null) {
+          assignedToPerson.getOrPut(bestUid) { ArrayList() }.add(idx)
+        } else {
+          unassignedHigh.add(idx)
+        }
+      }
+      for (list in assignedToPerson.values) {
+        clusters.add(list)
+      }
+    } else {
+      unassignedHigh.addAll(highIdx)
+    }
+
+    val un = unassignedHigh.size
+    if (un == 1) {
+      clusters.add(arrayListOf(unassignedHigh[0]))
+    } else if (un > 1500) {
+      // Large-gallery safety path: O(n * k) centroid-leader clustering avoids O(n^2) matrix OOM.
+      val centroids = ArrayList<FloatArray>()
+      val leaderMembers = ArrayList<ArrayList<Int>>()
+      for (idx in unassignedHigh) {
+        val r = rows[idx]
+        var bestC = -1
+        var bestD = threshF
+        for (ci in centroids.indices) {
+          val cEmb = centroids[ci]
+          var dot = 0f
+          val len = min(r.emb.size, cEmb.size)
+          for (k in 0 until len) dot += r.emb[k] * cEmb[k]
+          val d = 1f - dot
+          if (d <= bestD) {
+            bestD = d
+            bestC = ci
+          }
+        }
+        if (bestC >= 0) {
+          val list = leaderMembers[bestC]
+          val prevN = list.size.toFloat()
+          list.add(idx)
+          val cEmb = centroids[bestC]
+          var normSq = 0f
+          val len = min(r.emb.size, cEmb.size)
+          for (k in 0 until len) {
+            val v = (cEmb[k] * prevN + r.emb[k]) / (prevN + 1f)
+            cEmb[k] = v
+            normSq += v * v
+          }
+          val invNorm = if (normSq > 1e-12f) 1f / sqrt(normSq) else 1f
+          for (k in 0 until len) cEmb[k] *= invNorm
+        } else {
+          centroids.add(r.emb.copyOf())
+          leaderMembers.add(arrayListOf(idx))
+        }
+      }
+      clusters.addAll(leaderMembers)
+    } else if (un > 1) {
+      val halfSizeLong = un.toLong() * (un - 1) / 2
       if (halfSizeLong <= Int.MAX_VALUE) {
-        val rowStart = IntArray(hn)
+        val rowStart = IntArray(un)
         var acc = 0
-        for (i in 0 until hn) {
+        for (i in 0 until un) {
           rowStart[i] = acc
-          acc += hn - 1 - i
+          acc += un - 1 - i
         }
         val dist = FloatArray(halfSizeLong.toInt())
-        for (i in 0 until hn) {
-          val ri = rows[highIdx[i]]
+        for (i in 0 until un) {
+          val ri = rows[unassignedHigh[i]]
           val base = rowStart[i]
-          for (j in i + 1 until hn) {
-            val rj = rows[highIdx[j]]
+          for (j in i + 1 until un) {
+            val rj = rows[unassignedHigh[j]]
             var d: Float? = null
             if (ri.existingPersonUid != null && rj.existingPersonUid != null) {
               if (ri.existingPersonUid == rj.existingPersonUid && (ri.isLocked || rj.isLocked)) {
@@ -726,17 +926,17 @@ class GalleryDb(private val context: Context) :
           else dist[rowStart[j] + (i - j - 1)] = v
         }
 
-        val alive = IntArray(hn) { it }
-        var aliveCount = hn
-        val members = Array(hn) { i -> ArrayList<Int>(1).apply { add(highIdx[i]) } }
-        val size = IntArray(hn) { 1 }
-        val nearest = IntArray(hn)
-        val nearestDist = FloatArray(hn)
+        val alive = IntArray(un) { it }
+        var aliveCount = un
+        val members = Array(un) { i -> ArrayList<Int>(1).apply { add(unassignedHigh[i]) } }
+        val size = IntArray(un) { 1 }
+        val nearest = IntArray(un)
+        val nearestDist = FloatArray(un)
 
-        for (i in 0 until hn) {
+        for (i in 0 until un) {
           var bestD = Float.POSITIVE_INFINITY
           var bestJ = -1
-          for (j in 0 until hn) {
+          for (j in 0 until un) {
             if (i == j) continue
             val d = getD(i, j)
             if (d < bestD) { bestD = d; bestJ = j }
@@ -745,7 +945,6 @@ class GalleryDb(private val context: Context) :
           nearestDist[i] = bestD
         }
 
-        val threshF = threshold.toFloat()
         while (aliveCount > 1) {
           var best = Float.POSITIVE_INFINITY
           var bi = -1
